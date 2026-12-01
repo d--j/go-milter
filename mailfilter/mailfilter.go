@@ -114,8 +114,8 @@ func New(network, address string, decision DecisionModificationFunc, opts ...Opt
 		return nil, fmt.Errorf("the parameter decisionAt of WithDecisionAt is invalid")
 	}
 
-	if resolvedOptions.rcptToValidator != nil && resolvedOptions.decisionAt < DecisionAtMailFrom {
-		return nil, fmt.Errorf("you cannot use WithRcptToValidator together with WithDecisionAt set to DecisionAtConnect or DecisionAtHelo")
+	if resolvedOptions.rcptToValidator != nil && resolvedOptions.decisionAt <= DecisionAtMailFrom {
+		return nil, fmt.Errorf("you cannot use WithRcptToValidator together with WithDecisionAt set to DecisionAtConnect, DecisionAtHelo or DecisionAtMailFrom")
 	}
 
 	actions := milter.AllClientSupportedActionMasks
@@ -177,12 +177,20 @@ func New(network, address string, decision DecisionModificationFunc, opts ...Opt
 		}),
 		milter.WithActions(actions),
 		milter.WithProtocols(protocol),
+		// the backend re-adds the space the MTA swallowed when the MTA does not offer OptHeaderLeadingSpace
+		milter.WithOptionalProtocol(milter.OptHeaderLeadingSpace),
 	}
 	for i, macros := range macroStages {
 		milterOptions = append(milterOptions, milter.WithMacroRequest(milter.MacroStage(i), macros))
 	}
 	if resolvedOptions.onPanicCallback != nil {
 		milterOptions = append(milterOptions, milter.WithOnPanic(resolvedOptions.onPanicCallback))
+	}
+	if resolvedOptions.readTimeout != nil {
+		milterOptions = append(milterOptions, milter.WithReadTimeout(*resolvedOptions.readTimeout))
+	}
+	if resolvedOptions.maxSessions != nil {
+		milterOptions = append(milterOptions, milter.WithMaxSessions(*resolvedOptions.maxSessions))
 	}
 
 	// create socket to listen on
@@ -202,13 +210,11 @@ func New(network, address string, decision DecisionModificationFunc, opts ...Opt
 	}
 
 	// start the milter
-	f.wgDone.Add(1)
-	go func(socket net.Listener) {
+	f.wgDone.Go(func() {
 		if err := server.Serve(socket); err != nil && !errors.Is(err, milter.ErrServerClosed) {
 			milter.LogWarning("server.Serve() error: %s", err)
 		}
-		f.wgDone.Done()
-	}(socket)
+	})
 
 	return f, nil
 }

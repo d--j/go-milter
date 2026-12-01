@@ -10,7 +10,7 @@ import (
 	"time"
 )
 
-//go:generate go tool stringer -type=Code,ActionCode,ModifyActCode -output=wire_string.go
+//go:generate go tool -modfile=../../tools/go.mod stringer -type=Code,ActionCode,ModifyActCode -output=wire_string.go
 
 type Code byte
 
@@ -82,7 +82,16 @@ const maxPacketSize = 512 * 1024 * 1024
 // maxPacketSize bytes by sending nothing more than a 4-byte length header.
 const initialReadBufferSize = 64 * 1024
 
+// ReadPacket reads one milter packet of up to 512 MB from conn.
 func ReadPacket(conn net.Conn, timeout time.Duration) (*Message, error) {
+	return ReadPacketMax(conn, timeout, maxPacketSize)
+}
+
+// ReadPacketMax reads one milter packet from conn, like [ReadPacket].
+// It returns an error, without reading the packet data, when the packet is longer than maxLength bytes
+// (the command code counts towards the length). maxLength gets capped at 512 MB.
+func ReadPacketMax(conn net.Conn, timeout time.Duration, maxLength uint32) (*Message, error) {
+	maxLength = min(maxLength, maxPacketSize)
 	if timeout != 0 {
 		_ = conn.SetReadDeadline(time.Now().Add(timeout))
 		defer func(conn net.Conn) {
@@ -100,8 +109,8 @@ func ReadPacket(conn net.Conn, timeout time.Duration) (*Message, error) {
 		// every packet has at least the one byte command code
 		return nil, errors.New("milter: reject to read packet with length 0")
 	}
-	if length > maxPacketSize {
-		return nil, fmt.Errorf("milter: reject to read %d bytes in one message", length)
+	if length > maxLength {
+		return nil, fmt.Errorf("milter: reject to read %d bytes in one message (maximum is %d)", length, maxLength)
 	}
 
 	// read packet data, doubling the buffer (capped at length) only when it is full

@@ -67,6 +67,8 @@ type Trx interface {
 	// Sendmail may re-fold your header values (newline characters you inserted might get removed).
 	//
 	// For other MTAs this method does not do anything (since there we can ensure correct header ordering without this workaround).
+	// For Stalwart before v1.1.0 we automatically re-create header fields when you add or insert header fields, since
+	// these versions can only add header fields at the top of the header.
 	HeadersEnforceOrder()
 
 	// Body gets you a [io.ReadSeeker] of the body.

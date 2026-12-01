@@ -22,6 +22,7 @@ type mockSession struct {
 	actErr         error
 	progressErr    error
 	mod            *mockModifier
+	protocol       milter.OptProtocol
 }
 
 type mockModifier struct {
@@ -41,7 +42,7 @@ func (m *mockModifier) Version() uint32 {
 }
 
 func (m *mockModifier) Protocol() milter.OptProtocol {
-	return 0
+	return m.session.protocol
 }
 
 func (m *mockModifier) Actions() milter.OptAction {
@@ -613,6 +614,27 @@ func Test_backend_RcptToReject(t *testing.T) {
 	}
 }
 
+func Test_backend_RcptToValidatorSeesMailFrom(t *testing.T) {
+	t.Parallel()
+	b, s := newMockBackend()
+	var got []string
+	b.opts.rcptToValidator = func(_ context.Context, in *RcptToValidationInput) (Decision, error) {
+		got = []string{in.MailFrom.Addr, in.MailFrom.Args, in.MailFrom.Transport(), in.MailFrom.AuthenticatedUser(), in.MailFrom.AuthenticationMethod()}
+		in.MailFrom.Addr = "change in copy"
+		return Accept, nil
+	}
+	_, _ = b.MailFrom("sender@example.com", "SIZE=100", s.mod)
+	resp, err := b.RcptTo("root@localhost", "", s.mod)
+	assertContinue(t, resp, err)
+	expect := []string{"sender@example.com", "SIZE=100", "mail-mailer", "auth-authen", "auth-type"}
+	if !reflect.DeepEqual(got, expect) {
+		t.Fatalf("validator got MailFrom %q, expected %q", got, expect)
+	}
+	if b.transaction.origMailFrom.Addr != "sender@example.com" {
+		t.Fatalf("MailFrom was not copied to rcptToValidator")
+	}
+}
+
 func Test_backend_RcptToDiscard(t *testing.T) {
 	t.Parallel()
 	b, s := newMockBackend()
@@ -877,4 +899,76 @@ func Test_backend_RcptToPanicAfterProgressError(t *testing.T) {
 	}()
 	_, _ = b.RcptTo("root@localhost", "", s.mod)
 	t.Fatalf("RcptTo() did not re-panic")
+}
+
+func Test_backend_StalwartDeferDiscard(t *testing.T) {
+	t.Parallel()
+	discard := func(context.Context, Trx) (Decision, error) { return Discard, nil }
+	tests := []struct {
+		name      string
+		daemon    string
+		protocol  milter.OptProtocol
+		validator bool
+		optIn     bool
+		deferred  bool
+	}{
+		{"postfix", "smtpd", 0, false, true, false},
+		{"stalwart", "Stalwart v1.0.3", 0, false, true, true},
+		{"stalwart without option", "Stalwart v1.0.3", 0, false, false, false},
+		{"stalwart with OptNoBody", "Stalwart v1.0.3", milter.OptNoBody, false, true, false},
+		{"stalwart v1.1.1 with OptNoBody", "Stalwart v1.1.1", milter.OptNoBody, false, true, true},
+		{"stalwart v1.2.2", "Stalwart v1.2.2", 0, false, true, true},
+		{"postfix rcpt validator", "smtpd", 0, true, true, false},
+		{"stalwart rcpt validator", "Stalwart v1.0.3", 0, true, true, true},
+		{"stalwart rcpt validator without option", "Stalwart v1.0.3", 0, true, false, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			b, s := newMockBackend()
+			s.protocol = tt.protocol
+			s.macros.Set(milter.MacroDaemonName, tt.daemon)
+			b.decision = discard
+			b.opts.decisionAt = DecisionAtMailFrom
+			b.opts.deferDiscard = tt.optIn
+			if tt.validator {
+				b.opts.decisionAt = DecisionAtEndOfMessage
+				b.decision = func(context.Context, Trx) (Decision, error) { return Accept, nil }
+				b.opts.rcptToValidator = func(context.Context, *RcptToValidationInput) (Decision, error) { return Discard, nil }
+			}
+			resp, err := b.Connect("host", "tcp4", 25, "127.0.0.1", s.mod)
+			assertContinue(t, resp, err)
+			resp, err = b.MailFrom("root@localhost", "", s.mod)
+			if !tt.validator {
+				if tt.deferred {
+					assertContinue(t, resp, err)
+				} else {
+					if err != nil || resp != milter.RespDiscard {
+						t.Fatalf("MailFrom() = %v, %v, want discard", resp, err)
+					}
+					return
+				}
+			} else {
+				assertContinue(t, resp, err)
+				resp, err = b.RcptTo("nobody@localhost", "", s.mod)
+				if tt.deferred {
+					assertContinue(t, resp, err)
+				} else {
+					if err != nil || resp != milter.RespDiscard {
+						t.Fatalf("RcptTo() = %v, %v, want discard", resp, err)
+					}
+					return
+				}
+			}
+			resp, err = b.Data(s.mod)
+			assertContinue(t, resp, err)
+			resp, err = b.EndOfMessage(s.mod)
+			if err != nil || resp != milter.RespDiscard {
+				t.Fatalf("EndOfMessage() = %v, %v, want discard", resp, err)
+			}
+			if len(s.modifications) != 0 {
+				t.Fatalf("EndOfMessage() sent modifications %v", s.modifications)
+			}
+		})
+	}
 }

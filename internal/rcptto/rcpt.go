@@ -33,17 +33,27 @@ func Add(rcptTos []*addr.RcptTo, rcptTo string, esmtpArgs string) (out []*addr.R
 	return
 }
 
-// Del removes rcptTo from the slice rcptTos and returns the new slice.
-// When rcptTo is not part of rcptTos, the slice does not get altered.
+// Del removes every entry matching rcptTo from the slice rcptTos and returns the new slice.
+// The SMTP client can send the same recipient more than once (or in different spellings of the domain),
+// so all matching entries get removed, not only the first one.
+// When rcptTo is not part of rcptTos, rcptTos gets returned as-is.
+// Otherwise, a new slice gets returned and rcptTos itself does not get altered,
+// so it is safe to call Del while ranging over rcptTos.
 func Del(rcptTos []*addr.RcptTo, rcptTo string) (out []*addr.RcptTo) {
-	out = rcptTos
 	findR := addr.NewRcptTo(rcptTo, "", "")
 	findLocal, findDomain := findR.Local(), findR.AsciiDomain()
-	for i, r := range out {
+	for i, r := range rcptTos {
 		if r.Local() == findLocal && r.AsciiDomain() == findDomain {
-			out = append(out[:i], out[i+1:]...)
-			return
+			if out == nil {
+				out = make([]*addr.RcptTo, i, len(rcptTos)-1)
+				copy(out, rcptTos[:i])
+			}
+		} else if out != nil {
+			out = append(out, r)
 		}
+	}
+	if out == nil {
+		return rcptTos
 	}
 	return
 }

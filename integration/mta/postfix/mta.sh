@@ -17,6 +17,8 @@ if [ "tags" = "$1" ]; then
   fi
   echo "tls-no"
   echo "tls-starttls"
+  echo "reply-multiline"
+  echo "quarantine"
   exit 0
 fi
 

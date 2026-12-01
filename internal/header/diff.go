@@ -208,6 +208,58 @@ func Recreate(orig *Header, changed *Header) (changeInsertOps []Op, addOps []Op)
 	return
 }
 
+// RecreatePrefix is for MTAs that can only insert header fields at the very top (Stalwart before v1.1.0).
+// It deletes the header fields of orig that are above the last inserted header field of changed and returns them
+// together with the new header fields as addOps (in the order they should appear, the caller needs to insert them
+// at the top in reverse order). Header fields below the last inserted header field are only changed or deleted in
+// place, so their raw values stay untouched.
+// When changed does not insert header fields, RecreatePrefix returns the result of Diff.
+func RecreatePrefix(orig *Header, changed *Header) (changeInsertOps []Op, addOps []Op) {
+	last := -1
+	for i, f := range changed.fields {
+		if f.deleted {
+			continue
+		}
+		if f.Index < 0 || f.Index >= len(orig.fields) || orig.fields[f.Index].CanonicalKey != f.CanonicalKey {
+			last = i
+		}
+	}
+	if last < 0 {
+		return Diff(orig, changed)
+	}
+	inPrefix := make(map[int]bool)
+	for _, f := range changed.fields[:last+1] {
+		if f.Index >= 0 {
+			inPrefix[f.Index] = true
+		}
+	}
+	byIndex := make(map[int]*Field)
+	for _, f := range changed.fields {
+		if f.Index >= 0 {
+			byIndex[f.Index] = f
+		}
+	}
+	// the caller applies changeInsertOps in reverse order, so the same-name index of each op is still the original one
+	counter := make(map[string]int)
+	for i, o := range orig.fields {
+		counter[o.CanonicalKey]++
+		c, ok := byIndex[i]
+		switch {
+		case inPrefix[i] || !ok || c.deleted || c.CanonicalKey != o.CanonicalKey:
+			changeInsertOps = append(changeInsertOps, Op{Kind: KindChange, Index: counter[o.CanonicalKey], Name: o.Key(), Value: ""})
+		case !bytes.Equal(c.Raw, o.Raw):
+			changeInsertOps = append(changeInsertOps, Op{Kind: KindChange, Index: counter[o.CanonicalKey], Name: c.Key(), Value: c.Value()})
+		}
+	}
+	for i, f := range changed.fields[:last+1] {
+		if f.deleted {
+			continue
+		}
+		addOps = append(addOps, Op{Index: i, Name: f.Key(), Value: f.Value()})
+	}
+	return
+}
+
 // DiffOrRecreate is a convenience method that either calls Diff or Recreate
 func DiffOrRecreate(recreate bool, orig *Header, changed *Header) (changeInsertOps []Op, addOps []Op) {
 	if recreate {

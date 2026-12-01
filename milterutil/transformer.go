@@ -1,8 +1,10 @@
 package milterutil
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
+	"strings"
 	"unicode/utf8"
 
 	"golang.org/x/text/transform"
@@ -334,6 +336,138 @@ func (t *SMTPReplyTransformer) Reset() {
 
 var _ transform.Transformer = (*SMTPReplyTransformer)(nil)
 
+// SingleLineSMTPReplyTransformer is a [transform.Transformer] that reverts the multi-line formatting of
+// [FormatResponse]: it reads an SMTP reply in src (e.g. "550-5.7.1 a\r\n550 5.7.1 b") and joins all its lines into
+// a single-line reply in dst ("550 5.7.1 a b").
+//
+// CR LF, single CR and single LF in src are line breaks.
+// It removes the SMTP code of every line and the RFC 2034 enhanced status code that [SMTPReplyTransformer] repeated on
+// every line but the first. Lines get joined with a SP, except when the previous line was split by
+// [MaximumLineLengthTransformer] because it was too long (then there was no SP to begin with).
+// MaximumLength is the line length that was used for splitting, 0 means [DefaultMaximumLineLength].
+//
+// The line length of dst is not limited. It does not un-escape "%%", chain it with [SkipDoublePercentTransformer] for that.
+type SingleLineSMTPReplyTransformer struct {
+	MaximumLength uint
+	state         int
+	code          [3]byte
+	enhanced      []byte
+	lineLen       uint
+}
+
+const (
+	singleLineStateReplyStart = iota
+	singleLineStateLineStart
+	singleLineStateInLine
+)
+
+// singleLinePeek is how many bytes SingleLineSMTPReplyTransformer looks ahead at the start of a line:
+// the SMTP code with the separator ("550-") and the longest enhanced status code ("5.999.999 ") plus one byte.
+const singleLinePeek = 4 + 11
+
+var errInvalidSMTPReply = errors.New("milter: invalid SMTP reply")
+
+func isDigit(c byte) bool {
+	return c >= '0' && c <= '9'
+}
+
+func (t *SingleLineSMTPReplyTransformer) Transform(dst, src []byte, atEOF bool) (nDst, nSrc int, err error) {
+	maxLen := t.MaximumLength
+	if maxLen == 0 {
+		maxLen = DefaultMaximumLineLength
+	}
+	if maxLen < utf8.UTFMax {
+		return 0, 0, errWrongMaximumLineLength
+	}
+	for nSrc < len(src) {
+		switch t.state {
+		case singleLineStateReplyStart, singleLineStateLineStart:
+			rest := src[nSrc:]
+			if len(rest) < singleLinePeek && !atEOF && bytes.IndexAny(rest, "\r\n") == -1 {
+				return nDst, nSrc, transform.ErrShortSrc
+			}
+			line := rest
+			if i := bytes.IndexAny(line, "\r\n"); i > -1 {
+				line = line[:i]
+			}
+			skip := 0
+			if t.state == singleLineStateReplyStart {
+				if len(line) < 4 || !isDigit(line[0]) || !isDigit(line[1]) || !isDigit(line[2]) || (line[3] != '-' && line[3] != ' ') {
+					return nDst, nSrc, errInvalidSMTPReply
+				}
+				if len(dst) < nDst+4 {
+					return nDst, nSrc, transform.ErrShortDst
+				}
+				copy(t.code[:], line[:3])
+				code := uint16(line[0]-'0')*100 + uint16(line[1]-'0')*10 + uint16(line[2]-'0')
+				if end := FindEnhancedErrorCodeEnd(line[4:], code); end > -1 {
+					t.enhanced = bytes.Clone(line[4 : 4+end])
+				}
+				nDst += copy(dst[nDst:], line[:3])
+				dst[nDst] = sp
+				nDst++
+				skip = 4
+			} else {
+				if len(line) >= 4 && bytes.Equal(line[:3], t.code[:]) && (line[3] == '-' || line[3] == ' ') {
+					skip = 4
+				}
+				// the enhanced status code is repeated on every line, we only need it once
+				if len(t.enhanced) > 0 && bytes.HasPrefix(line[skip:], t.enhanced) {
+					skip += len(t.enhanced)
+				}
+				// MaximumLineLengthTransformer splits lines that are too long without regard to word boundaries
+				if t.lineLen < maxLen-utf8.UTFMax+1 {
+					if nDst >= len(dst) {
+						return nDst, nSrc, transform.ErrShortDst
+					}
+					dst[nDst] = sp
+					nDst++
+				}
+			}
+			nSrc += skip
+			t.lineLen = 0
+			t.state = singleLineStateInLine
+		case singleLineStateInLine:
+			c := src[nSrc]
+			// CR LF, single CR and single LF are line breaks
+			if c == cr {
+				if nSrc+1 == len(src) && !atEOF {
+					return nDst, nSrc, transform.ErrShortSrc
+				}
+				nSrc++
+				if nSrc < len(src) && src[nSrc] == lf {
+					nSrc++
+				}
+				t.state = singleLineStateLineStart
+				continue
+			} else if c == lf {
+				nSrc++
+				t.state = singleLineStateLineStart
+				continue
+			}
+			if nDst >= len(dst) {
+				return nDst, nSrc, transform.ErrShortDst
+			}
+			dst[nDst] = c
+			nDst++
+			nSrc++
+			t.lineLen++
+		}
+	}
+	if atEOF && t.state == singleLineStateReplyStart {
+		return nDst, nSrc, errInvalidSMTPReply
+	}
+	return nDst, nSrc, nil
+}
+
+func (t *SingleLineSMTPReplyTransformer) Reset() {
+	t.state = singleLineStateReplyStart
+	t.enhanced = nil
+	t.lineLen = 0
+}
+
+var _ transform.Transformer = (*SingleLineSMTPReplyTransformer)(nil)
+
 // DefaultMaximumLineLength is the maximum line length (in bytes) that will be used by [MaximumLineLengthTransformer]
 // when its MaximumLength value is zero.
 // The SMTP protocol theoretically allows up to 1000 bytes. We default to 950 bytes since some MTAs do forceful line
@@ -462,6 +596,92 @@ func (t *NulToSpTransformer) Transform(dst, src []byte, _ bool) (nDst, nSrc int,
 
 var _ transform.Transformer = (*NulToSpTransformer)(nil)
 
+// HeaderValueFoldingTransformer is a [transform.Transformer] that makes sure that every line break in src is followed by
+// SP or HT in dst: it adds a HT after a line break that is not followed by SP or HT.
+// CR LF, single CR and single LF in src are line breaks, dst uses LF line endings.
+// It removes lines that are empty or only consist of SP and HT, and all line breaks at the end of src.
+//
+// A line break without whitespace after it would end a header field, and the rest of the value would become
+// a new header field of its own (header injection).
+// An empty line would end the header section. A line of only whitespace is obsolete syntax (RFC 5322 section 4.2),
+// some parsers might also treat it as the end of the header section.
+//
+// The whitespace after a line break gets buffered until the transformer knows whether the line has other content.
+type HeaderValueFoldingTransformer struct {
+	inBreak bool   // we read line breaks, but we did not write them yet
+	ws      []byte // the whitespace after the last line break that we did not write yet
+	wsPos   int    // the number of bytes of ws that we already wrote
+	lfDone  bool   // we already wrote the LF of the pending line break
+	prevCR  bool   // the last byte was a CR, so an LF that follows it belongs to the same line break
+}
+
+func (t *HeaderValueFoldingTransformer) Transform(dst, src []byte, atEOF bool) (nDst, nSrc int, err error) {
+	for nSrc < len(src) {
+		c := src[nSrc]
+		if c == cr || c == lf {
+			if c == cr || !t.prevCR {
+				// a new line break: the line before it was empty or whitespace only, if we are already in a break
+				t.inBreak = true
+				t.ws = t.ws[:0]
+			}
+			t.prevCR = c == cr
+			nSrc++
+			continue
+		}
+		t.prevCR = false
+		if t.inBreak {
+			if c == sp || c == '\t' {
+				t.ws = append(t.ws, c)
+				nSrc++
+				continue
+			}
+			// c is the first content of the line: write the line break, and the whitespace before c or a HT
+			if !t.lfDone {
+				if nDst >= len(dst) {
+					return nDst, nSrc, transform.ErrShortDst
+				}
+				dst[nDst] = lf
+				nDst++
+				t.lfDone = true
+			}
+			if len(t.ws) == 0 {
+				if nDst >= len(dst) {
+					return nDst, nSrc, transform.ErrShortDst
+				}
+				dst[nDst] = '\t'
+				nDst++
+			}
+			for t.wsPos < len(t.ws) {
+				if nDst >= len(dst) {
+					return nDst, nSrc, transform.ErrShortDst
+				}
+				dst[nDst] = t.ws[t.wsPos]
+				nDst++
+				t.wsPos++
+			}
+			t.inBreak, t.lfDone, t.ws, t.wsPos = false, false, t.ws[:0], 0
+		}
+		if nDst >= len(dst) {
+			return nDst, nSrc, transform.ErrShortDst
+		}
+		dst[nDst] = c
+		nDst++
+		nSrc++
+	}
+	if atEOF {
+		// pending line breaks and whitespace-only lines at the end of src get dropped
+		t.Reset()
+	}
+	return nDst, nSrc, nil
+}
+
+func (t *HeaderValueFoldingTransformer) Reset() {
+	t.inBreak, t.lfDone, t.prevCR = false, false, false
+	t.ws, t.wsPos = t.ws[:0], 0
+}
+
+var _ transform.Transformer = (*HeaderValueFoldingTransformer)(nil)
+
 // CrLfToLf is a helper that uses [CrLfToLfTransformer] to replace all line endings with only LF.
 // It also replaces NUL bytes with SP.
 //
@@ -477,6 +697,18 @@ func CrLfToLf(s string) string {
 // Sendmail does not like newlines in quarantine reasons.
 func NewlineToSpace(s string) string {
 	t := transform.Chain(&NulToSpTransformer{}, &NewlineToSpaceTransformer{})
+	dst, _, _ := transform.String(t, s)
+	return dst
+}
+
+// FoldHeaderValue converts s to the milter wire format for header values: LF line endings, no NUL bytes
+// (they get replaced with SP), every LF followed by SP or HT, no empty or whitespace-only lines and no LF at the end.
+// See [HeaderValueFoldingTransformer].
+func FoldHeaderValue(s string) string {
+	if strings.IndexAny(s, "\r\n\x00") == -1 {
+		return s
+	}
+	t := transform.Chain(&NulToSpTransformer{}, &HeaderValueFoldingTransformer{})
 	dst, _, _ := transform.String(t, s)
 	return dst
 }

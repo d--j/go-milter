@@ -3,6 +3,7 @@ package integration
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
@@ -49,15 +50,17 @@ func Test(decider mailfilter.DecisionModificationFunc, opts ...mailfilter.Option
 	log.Printf("Started milter on %s:%s", filter.Addr().Network(), filter.Addr().String())
 
 	// wait for SIGINT or SIGTERM
-	sig := make(chan os.Signal, 1)
-	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
-	go func() {
-		<-sig
-		log.Printf("Gracefully shutting down milter…")
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		filter.Shutdown(ctx)
-	}()
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	<-ctx.Done()
+	stop() // a second signal kills the program immediately
+
+	log.Printf("Gracefully shutting down milter…")
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := filter.Shutdown(shutdownCtx); err != nil {
+		log.Println(err)
+	}
 
 	filter.Wait()
 
@@ -88,29 +91,31 @@ func TestServer(opts ...milter.Option) {
 
 	server := milter.NewServer(opts...)
 
-	var wgDone sync.WaitGroup
-	wgDone.Add(1)
-	go func(socket net.Listener) {
-		if err := server.Serve(socket); err != nil {
+	// stop on SIGINT or SIGTERM
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	// start the milter
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		if err := server.Serve(socket); err != nil && !errors.Is(err, milter.ErrServerClosed) {
 			log.Println(err)
 		}
-		wgDone.Done()
-	}(socket)
+		stop() // also end main when Serve fails
+	})
 
 	log.Printf("Started milter on %s:%s", socket.Addr().Network(), socket.Addr().String())
 
-	// wait for SIGINT or SIGTERM
-	sig := make(chan os.Signal, 1)
-	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
-	go func() {
-		<-sig
-		log.Printf("Gracefully shutting down milter…")
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		server.Shutdown(ctx)
-	}()
+	<-ctx.Done()
+	stop() // a second signal kills the program immediately
 
-	wgDone.Wait()
+	log.Printf("Gracefully shutting down milter…")
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := server.Shutdown(shutdownCtx); err != nil {
+		log.Println(err)
+	}
+	wg.Wait()
 
 	if server.MilterCount() != uint64(*ExpectedBackends) {
 		log.Printf("expected %d backends, got %d", *ExpectedBackends, server.MilterCount())

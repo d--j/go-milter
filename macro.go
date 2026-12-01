@@ -1,6 +1,7 @@
 package milter
 
 import (
+	"errors"
 	"fmt"
 	"maps"
 	"strings"
@@ -281,10 +282,36 @@ func (r *macroReader) Get(name MacroName) string {
 
 var _ Macros = &macroReader{}
 
-func parseRequestedMacros(str string) []string {
-	return removeEmpty(strings.FieldsFunc(str, func(r rune) bool {
-		return unicode.IsSpace(r) || r == ','
-	}))
+// maxMacrosPerStage is the maximum number of macros a milter can request for one stage
+// (and the maximum number of macros the MTA can send for one stage).
+// MTAs send at most a few dozen macros per stage.
+const maxMacrosPerStage = 512
+
+// errTooManyMacros is returned by [parseRequestedMacros] when the milter requested more than [maxMacrosPerStage] macros.
+var errTooManyMacros = errors.New("too many macros")
+
+func isMacroSeparator(r rune) bool {
+	return unicode.IsSpace(r) || r == ','
+}
+
+// parseRequestedMacros parses the space or comma separated list of macro names that a milter sent us.
+// It returns errTooManyMacros when the list has more than maxMacros entries.
+// It counts the entries before it splits str, so a huge list cannot make it allocate a huge slice.
+func parseRequestedMacros(str string, maxMacros int) ([]string, error) {
+	n := 0
+	inField := false
+	for _, r := range str {
+		if isMacroSeparator(r) {
+			inField = false
+		} else if !inField {
+			inField = true
+			n++
+			if n > maxMacros {
+				return nil, fmt.Errorf("%w: more than %d", errTooManyMacros, maxMacros)
+			}
+		}
+	}
+	return removeEmpty(strings.FieldsFunc(str, isMacroSeparator)), nil
 }
 
 func removeEmpty(str []string) []string {

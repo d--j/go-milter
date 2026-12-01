@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"reflect"
 	"strings"
 	"testing"
@@ -307,31 +308,6 @@ func TestTransaction_sendModifications(t1 *testing.T) {
 	}
 }
 
-func TestMTA_IsSendmail(t *testing.T) {
-	type fields struct {
-		Version string
-	}
-	tests := []struct {
-		name   string
-		fields fields
-		want   bool
-	}{
-		{"vanilla", fields{"8.15.2"}, true},
-		{"suffixed", fields{"8.15.2-ubuntu12"}, true},
-		{"Postfix default", fields{"Postfix 8.15.2"}, false},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			m := &MTA{
-				Version: tt.fields.Version,
-			}
-			if got := m.IsSendmail(); got != tt.want {
-				t.Errorf("IsSendmail() = %v, want %v", got, tt.want)
-			}
-		})
-	}
-}
-
 func Test_transaction_HeadersEnforceOrder(t1 *testing.T) {
 	type fields struct {
 		mta MTA
@@ -401,5 +377,200 @@ func Test_transaction_Data(t1 *testing.T) {
 				t1.Errorf("Data() = %q, want %q", got, tt.want)
 			}
 		})
+	}
+}
+
+// useTempDir makes os.CreateTemp("", …) create its files in a fresh directory and returns a function
+// that counts the files left in it.
+func useTempDir(t *testing.T) func() int {
+	t.Helper()
+	dir := t.TempDir()
+	t.Setenv("TMPDIR", dir)
+	t.Setenv("TMP", dir)
+	t.Setenv("TEMP", dir)
+	return func() int {
+		t.Helper()
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(entries)
+	}
+}
+
+func Test_transaction_addBodyChunk_ClearWhenTooBigRemovesTempFile(t1 *testing.T) {
+	countFiles := useTempDir(t1)
+	t := &transaction{bodyOpt: bodyOption{MaxMem: 10, MaxSize: 100, MaxAction: ClearWhenTooBig}}
+	if err := t.addBodyChunk(bytes.Repeat([]byte("a"), 50)); err != nil {
+		t1.Fatal(err)
+	}
+	if got := countFiles(); got != 1 {
+		t1.Fatalf("expected the body to spill into 1 temp file, got %d files", got)
+	}
+	if err := t.addBodyChunk(bytes.Repeat([]byte("a"), 60)); err != nil {
+		t1.Fatal(err)
+	}
+	if got := countFiles(); got != 0 {
+		t1.Errorf("ClearWhenTooBig left %d temp file(s) behind", got)
+	}
+	if t.wantsBodyChunks() {
+		t1.Errorf("wantsBodyChunks() = true after body got too big")
+	}
+	t.cleanup()
+}
+
+func Test_transaction_bufferedReplacementRemovesTempFile(t1 *testing.T) {
+	newTrx := func(r io.Reader) *transaction {
+		hdrs, _ := header.New([]byte("From: root@localhost\r\n\r\n"))
+		t := &transaction{bodyOpt: bodyOption{MaxMem: 10}, headers: hdrs}
+		t.ReplaceBody(r)
+		return t
+	}
+	big := bytes.Repeat([]byte("b"), 100)
+	t1.Run("closeReplacementBody", func(t1 *testing.T) {
+		countFiles := useTempDir(t1)
+		t := newTrx(bytes.NewReader(big))
+		if _, err := io.ReadAll(t.Data()); err != nil {
+			t1.Fatal(err)
+		}
+		if got := countFiles(); got != 1 {
+			t1.Fatalf("expected the replacement to spill into 1 temp file, got %d files", got)
+		}
+		t.closeReplacementBody()
+		if got := countFiles(); got != 0 {
+			t1.Errorf("closeReplacementBody left %d temp file(s) behind", got)
+		}
+	})
+	t1.Run("second ReplaceBody", func(t1 *testing.T) {
+		countFiles := useTempDir(t1)
+		t := newTrx(bytes.NewReader(big))
+		_, _ = io.ReadAll(t.Data())
+		t.ReplaceBody(bytes.NewReader([]byte("small")))
+		if got := countFiles(); got != 0 {
+			t1.Errorf("second ReplaceBody left %d temp file(s) behind", got)
+		}
+		t.cleanup()
+	})
+	t1.Run("copy error", func(t1 *testing.T) {
+		countFiles := useTempDir(t1)
+		t := newTrx(io.MultiReader(bytes.NewReader(big), body.ErrReader{Err: io.ErrUnexpectedEOF}))
+		if _, err := io.ReadAll(t.Data()); err == nil {
+			t1.Fatal("expected an error")
+		}
+		if got := countFiles(); got != 0 {
+			t1.Errorf("Data() error path left %d temp file(s) behind", got)
+		}
+		t.cleanup()
+	})
+	t1.Run("sendModifications", func(t1 *testing.T) {
+		countFiles := useTempDir(t1)
+		t := newTrx(bytes.NewReader(big))
+		t.origHeaders = t.headers.Copy()
+		t.decision = Accept
+		_, _ = io.ReadAll(t.Data())
+		_, s := newMockBackend()
+		if err := t.sendModifications(s.mod); err != nil {
+			t1.Fatal(err)
+		}
+		if got := countFiles(); got != 0 {
+			t1.Errorf("sendModifications left %d temp file(s) behind", got)
+		}
+	})
+}
+
+func Test_transaction_sendModifications_rewindsBufferedReplacement(t1 *testing.T) {
+	replacement := []byte("replaced body\r\n")
+	for _, readBytes := range []int{-1, 0, 5} {
+		t1.Run(fmt.Sprintf("read-%d", readBytes), func(t1 *testing.T) {
+			hdrs, _ := header.New([]byte("From: root@localhost\r\n\r\n"))
+			t := &transaction{bodyOpt: bodyOption{MaxMem: 1024}, headers: hdrs, origHeaders: hdrs.Copy(), decision: Accept}
+			t.ReplaceBody(bytes.NewReader(replacement))
+			data := t.Data()
+			switch {
+			case readBytes < 0:
+				_, _ = io.ReadAll(data)
+			case readBytes > 0:
+				// read the headers and the first bytes of the body
+				_, _ = io.ReadFull(data, make([]byte, len("From: root@localhost\r\n\r\n")+readBytes))
+			}
+			_, s := newMockBackend()
+			if err := t.sendModifications(s.mod); err != nil {
+				t1.Fatal(err)
+			}
+			var got []byte
+			for _, act := range s.modifications {
+				if act.Type == milter.ActionReplaceBody {
+					got = append(got, act.Body...)
+				}
+			}
+			if !bytes.Equal(got, replacement) {
+				t1.Errorf("ReplaceBody sent %q, want %q", got, replacement)
+			}
+		})
+	}
+}
+
+func Test_transaction_DelRcptTo_duplicateRecipients(t1 *testing.T) {
+	tests := []struct {
+		name  string
+		rcpts []string
+	}{
+		{"exact duplicates", []string{"ceo@corp.example", "ceo@corp.example"}},
+		{"domain case variants", []string{"ceo@CORP.example", "ceo@corp.example"}},
+	}
+	for _, tt := range tests {
+		t1.Run(tt.name, func(t1 *testing.T) {
+			b, s := newMockBackend()
+			t1.Cleanup(b.transaction.cleanup)
+			_, _ = b.MailFrom("attacker@example.net", "", s.mod)
+			for _, r := range tt.rcpts {
+				_, _ = b.RcptTo(r, "", s.mod)
+			}
+			b.transaction.makeDecision(context.Background(), func(_ context.Context, trx Trx) (Decision, error) {
+				if trx.HasRcptTo("ceo@corp.example") {
+					trx.DelRcptTo("ceo@corp.example")
+				}
+				if trx.HasRcptTo("ceo@corp.example") {
+					t1.Errorf("HasRcptTo() = true after DelRcptTo()")
+				}
+				return Accept, nil
+			})
+			if err := b.transaction.sendModifications(s.mod); err != nil {
+				t1.Fatal(err)
+			}
+			deleted := map[string]bool{}
+			for _, act := range s.modifications {
+				if act.Type == milter.ActionDelRcpt {
+					deleted[strings.Trim(act.Rcpt, "<>")] = true
+				}
+			}
+			for _, r := range tt.rcpts {
+				if !deleted[r] {
+					t1.Errorf("no DelRcpt sent for %q, sent: %v", r, outputMessages(s.modifications))
+				}
+			}
+		})
+	}
+}
+
+func Test_canResendHeaders_bareLineBreaks(t *testing.T) {
+	tests := []struct {
+		value string
+		want  bool
+	}{
+		{" plain", true},
+		{" folded\r\n\tline", true},
+		{" folded\r\n line", true},
+		{" folded\n line", true},
+		{" bare cr\rX-Evil: yes", false},
+		{" bare lf\nX-Evil: yes", false},
+		{" bare crlf\r\nX-Evil: yes", false},
+		{" trailing\r\n", false},
+	}
+	for _, tt := range tests {
+		ops := []header.Op{{Kind: header.KindInsert, Index: 0, Name: "Subject", Value: tt.value}}
+		if got := canResendHeaders(ops); got != tt.want {
+			t.Errorf("canResendHeaders(%q) = %v, want %v", tt.value, got, tt.want)
+		}
 	}
 }

@@ -257,7 +257,11 @@ type Server struct {
 	activeSessions map[*serverSession]struct{}
 	mu             sync.Mutex
 	inShutdown     atomic.Bool
+	doneChan       chan struct{} // closed when the server gets closed or shut down, guarded by mu
+	sessionSlots   chan struct{} // semaphore for the maximum number of concurrent sessions, nil means no limit
 	milterCount    atomic.Uint64
+	// macroWarningLogged is true when we already logged that an MTA does not support macro requests
+	macroWarningLogged atomic.Bool
 }
 
 // NewServer creates a new milter server.
@@ -272,8 +276,9 @@ func NewServer(opts ...Option) *Server {
 		maxVersion:   MaxServerProtocolVersion,
 		actions:      0,
 		protocol:     0,
-		readTimeout:  0,
+		readTimeout:  DefaultServerReadTimeout,
 		writeTimeout: 10 * time.Second,
+		maxSessions:  DefaultServerMaxSessions,
 	}
 	if len(opts) > 0 {
 		for _, o := range opts {
@@ -299,8 +304,21 @@ func NewServer(opts ...Option) *Server {
 		options.actions = options.actions | OptSetMacros
 	}
 
-	return &Server{options: options}
+	server := &Server{options: options}
+	if options.maxSessions > 0 {
+		server.sessionSlots = make(chan struct{}, options.maxSessions)
+	}
+	return server
 }
+
+const (
+	// DefaultServerReadTimeout is the default read timeout of a [Server] (see [WithReadTimeout]).
+	// It is longer than the 1-hour default command timeout of Sendmail (Postfix uses 5 minutes),
+	// so it only closes sessions that the MTA would not use anymore.
+	DefaultServerReadTimeout = time.Hour + 5*time.Minute
+	// DefaultServerMaxSessions is the default maximum number of concurrent sessions of a [Server] (see [WithMaxSessions]).
+	DefaultServerMaxSessions = 1000
+)
 
 // onceCloseListener wraps a net.Listener, protecting it from multiple Close calls.
 type onceCloseListener struct {
@@ -327,15 +345,42 @@ func (s *Server) Serve(ln net.Listener) error {
 	}
 	defer s.trackListener(localLn, false)
 
+	var tempDelay time.Duration // how long to sleep on accept failure
 	for {
+		// wait for a free session slot before we accept the next connection,
+		// further connections wait in the listen backlog of the operating system
+		if s.sessionSlots != nil {
+			select {
+			case s.sessionSlots <- struct{}{}:
+			case <-s.getDoneChan():
+				return nil
+			}
+		}
 		conn, err := localLn.Accept()
 		if err != nil {
+			s.releaseSessionSlot()
 			if s.shuttingDown() {
 				return nil
 			}
+			if isTemporaryAcceptError(err) {
+				// e.g. too many open files: retry with exponential back-off like net/http does,
+				// the condition goes away when sessions end
+				tempDelay = nextAcceptDelay(tempDelay)
+				LogWarning("milter: accept error: %v; retrying in %v", err, tempDelay)
+				timer := time.NewTimer(tempDelay)
+				select {
+				case <-timer.C:
+				case <-s.getDoneChan():
+					timer.Stop()
+					return nil
+				}
+				continue
+			}
 			return err
 		}
+		tempDelay = 0
 		go func(conn net.Conn) {
+			defer s.releaseSessionSlot()
 			session := serverSession{}
 			if !s.trackSession(&session, true) {
 				_ = conn.Close()
@@ -354,6 +399,53 @@ func (s *Server) Serve(ln net.Listener) error {
 			session.init(s, conn, s.options.maxVersion, s.options.actions, s.options.protocol)
 			session.HandleMilterCommands()
 		}(conn)
+	}
+}
+
+// nextAcceptDelay returns how long Serve waits before it calls Accept again after a temporary error,
+// when it waited delay after the last error (0 when the last Accept call succeeded).
+func nextAcceptDelay(delay time.Duration) time.Duration {
+	if delay == 0 {
+		return 5 * time.Millisecond
+	}
+	return min(delay*2, time.Second)
+}
+
+// releaseSessionSlot frees a slot that Serve took for a session
+func (s *Server) releaseSessionSlot() {
+	if s.sessionSlots != nil {
+		<-s.sessionSlots
+	}
+}
+
+// isTemporaryAcceptError returns true when err is an Accept error that can go away by itself
+// (e.g. EMFILE/ENFILE "too many open files" or ECONNABORTED).
+func isTemporaryAcceptError(err error) bool {
+	var temporary interface{ Temporary() bool }
+	return errors.As(err, &temporary) && temporary.Temporary()
+}
+
+// getDoneChan returns a channel that gets closed when the server gets closed or shut down
+func (s *Server) getDoneChan() <-chan struct{} {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.getDoneChanLocked()
+}
+
+func (s *Server) getDoneChanLocked() chan struct{} {
+	if s.doneChan == nil {
+		s.doneChan = make(chan struct{})
+	}
+	return s.doneChan
+}
+
+func (s *Server) closeDoneChanLocked() {
+	ch := s.getDoneChanLocked()
+	select {
+	case <-ch:
+		// already closed
+	default:
+		close(ch)
 	}
 }
 
@@ -392,6 +484,7 @@ func (s *Server) Close() error {
 	s.inShutdown.Store(true)
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.closeDoneChanLocked()
 	err := s.closeListenersLocked()
 	s.mu.Unlock()
 	s.listenerGroup.Wait()
@@ -410,6 +503,7 @@ const shutdownPollIntervalMax = 500 * time.Millisecond
 func (s *Server) Shutdown(ctx context.Context) error {
 	s.inShutdown.Store(true)
 	s.mu.Lock()
+	s.closeDoneChanLocked()
 	lnerr := s.closeListenersLocked()
 	s.mu.Unlock()
 	s.listenerGroup.Wait()

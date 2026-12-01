@@ -1,9 +1,10 @@
 package mailfilter
 
 import (
+	"reflect"
+
 	"github.com/d--j/go-milter"
 	"github.com/d--j/go-milter/milterutil"
-	"reflect"
 )
 
 type Decision interface {

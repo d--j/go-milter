@@ -3,13 +3,14 @@ package header
 
 import (
 	"bytes"
-	"github.com/emersion/go-message"
 	"io"
 	netmail "net/mail"
 	"net/textproto"
 	"regexp"
 	"strings"
 	"time"
+
+	"github.com/emersion/go-message"
 
 	"github.com/d--j/go-milter/mailfilter/header"
 	"github.com/emersion/go-message/mail"

@@ -3,6 +3,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"log"
 	"net"
@@ -59,30 +60,31 @@ func main() {
 	defer func(server *milter.Server) {
 		_ = server.Close()
 	}(server)
-	var wgDone sync.WaitGroup
-	wgDone.Add(1)
-	go func(socket net.Listener) {
-		if err := server.Serve(socket); err != nil {
+	// stop on SIGINT or SIGTERM
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	// start the milter
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		if err := server.Serve(socket); err != nil && !errors.Is(err, milter.ErrServerClosed) {
 			log.Println(err)
 		}
-		wgDone.Done()
-	}(socket)
+		stop() // also end main when Serve fails
+	})
 
 	log.Printf("Started milter on %s:%s", socket.Addr().Network(), socket.Addr().String())
 
-	// wait for SIGINT or SIGTERM
-	sig := make(chan os.Signal, 1)
-	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
-	go func() {
-		<-sig
-		log.Printf("Gracefully shutting down milter…")
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		server.Shutdown(ctx)
-	}()
+	<-ctx.Done()
+	stop() // a second signal kills the program immediately
 
-	// quit when milter quits
-	wgDone.Wait()
+	log.Printf("Gracefully shutting down milter…")
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := server.Shutdown(shutdownCtx); err != nil {
+		log.Println(err)
+	}
+	wg.Wait()
 
 	log.Printf("Milter created %d backends", server.MilterCount())
 }

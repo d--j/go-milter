@@ -3,6 +3,7 @@ package testtrx_test
 import (
 	"context"
 	"fmt"
+
 	"github.com/d--j/go-milter/mailfilter"
 	"github.com/d--j/go-milter/mailfilter/addr"
 	"github.com/d--j/go-milter/mailfilter/testtrx"

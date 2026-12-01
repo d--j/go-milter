@@ -1,2 +1,3 @@
+REQUIRE quarantine
 FROM <quarantine@example.com>
 DECISION DISCARD-OR-QUARANTINE

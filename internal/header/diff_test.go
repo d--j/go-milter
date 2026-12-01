@@ -255,3 +255,93 @@ func TestDiffOrRecreate(t *testing.T) {
 		})
 	}
 }
+
+func TestRecreatePrefix(t *testing.T) {
+	orig := testHeader()
+	// changes without inserts
+	changeSubject := testHeader()
+	f := changeSubject.Fields()
+	for f.Next() {
+		if f.CanonicalKey() == "Subject" {
+			f.Set("changed")
+		}
+	}
+	// insert after the second header field: From and To get recreated, Subject and Date stay untouched
+	insertMiddle := testHeader()
+	f = insertMiddle.Fields()
+	f.Next()
+	f.Next()
+	f.InsertAfter("X-Test", "1")
+	// insert at the top and change/delete fields below it
+	insertTopChangeBelow := testHeader()
+	f = insertTopChangeBelow.Fields()
+	f.Next()
+	f.InsertBefore("X-Top", "1")
+	f.Next() // To
+	f.Del()
+	f.Next() // Subject
+	f.Set("changed")
+	// insert after the second header field and delete the first one
+	insertMiddleDelFirst := testHeader()
+	f = insertMiddleDelFirst.Fields()
+	f.Next()
+	f.Del()
+	f.Next()
+	f.InsertAfter("X-Test", "1")
+	// a field that got replaced with a field of another name counts as inserted
+	replaced := testHeader()
+	f = replaced.Fields()
+	f.Next()
+	f.Next()
+	f.Replace("X-Replaced", "1")
+	tests := []struct {
+		name                string
+		changed             *Header
+		wantChangeInsertOps []Op
+		wantAddOps          []Op
+	}{
+		{"equal", orig, nil, nil},
+		{"change-only", changeSubject, []Op{
+			{Kind: KindChange, Index: 1, Name: "subject", Value: " changed"},
+		}, nil},
+		{"insert-middle", insertMiddle, []Op{
+			{Kind: KindChange, Index: 1, Name: "From", Value: ""},
+			{Kind: KindChange, Index: 1, Name: "To", Value: ""},
+		}, []Op{
+			{Index: 0, Name: "From", Value: " <root@localhost>"},
+			{Index: 1, Name: "To", Value: "  <root@localhost>, <nobody@localhost>"},
+			{Index: 2, Name: "X-Test", Value: " 1"},
+		}},
+		{"insert-top-change-below", insertTopChangeBelow, []Op{
+			{Kind: KindChange, Index: 1, Name: "To", Value: ""},
+			{Kind: KindChange, Index: 1, Name: "subject", Value: " changed"},
+		}, []Op{
+			{Index: 0, Name: "X-Top", Value: " 1"},
+		}},
+		{"insert-middle-del-first", insertMiddleDelFirst, []Op{
+			{Kind: KindChange, Index: 1, Name: "From", Value: ""},
+			{Kind: KindChange, Index: 1, Name: "To", Value: ""},
+		}, []Op{
+			{Index: 1, Name: "To", Value: "  <root@localhost>, <nobody@localhost>"},
+			{Index: 2, Name: "X-Test", Value: " 1"},
+		}},
+		{"replaced", replaced, []Op{
+			{Kind: KindChange, Index: 1, Name: "From", Value: ""},
+			{Kind: KindChange, Index: 1, Name: "To", Value: ""},
+		}, []Op{
+			{Index: 0, Name: "From", Value: " <root@localhost>"},
+			{Index: 1, Name: "X-Replaced", Value: " 1"},
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			gotChangeInsertOps, gotAddOps := RecreatePrefix(orig, tt.changed)
+			if !reflect.DeepEqual(gotChangeInsertOps, tt.wantChangeInsertOps) {
+				t.Errorf("RecreatePrefix() gotChangeInsertOps = %+v, want %+v", gotChangeInsertOps, tt.wantChangeInsertOps)
+			}
+			if !reflect.DeepEqual(gotAddOps, tt.wantAddOps) {
+				t.Errorf("RecreatePrefix() gotAddOps = %+v, want %+v", gotAddOps, tt.wantAddOps)
+			}
+		})
+	}
+}

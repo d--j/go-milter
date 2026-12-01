@@ -174,3 +174,55 @@ func TestWithOnPanic(t *testing.T) {
 		t.Fatalf("did not set the correct onPanicCallback, got %v", got)
 	}
 }
+
+func TestWithOptionalProtocol(t *testing.T) {
+	t.Parallel()
+	apply := func(opts ...Option) options {
+		o := options{}
+		for _, opt := range opts {
+			opt(&o)
+		}
+		return o
+	}
+	tests := []struct {
+		name         string
+		opts         []Option
+		wantProtocol OptProtocol
+		wantOptional OptProtocol
+	}{
+		{"optional", []Option{WithOptionalProtocol(OptHeaderLeadingSpace)}, OptHeaderLeadingSpace, OptHeaderLeadingSpace},
+		{"WithProtocols makes it required", []Option{WithOptionalProtocol(OptHeaderLeadingSpace), WithProtocols(OptHeaderLeadingSpace)}, OptHeaderLeadingSpace, 0},
+		{"WithProtocol makes it required", []Option{WithOptionalProtocol(OptHeaderLeadingSpace | OptRcptRej), WithProtocol(OptHeaderLeadingSpace)}, OptHeaderLeadingSpace | OptRcptRej, OptRcptRej},
+		{"WithoutProtocol removes it", []Option{WithOptionalProtocol(OptHeaderLeadingSpace), WithoutProtocol(OptHeaderLeadingSpace)}, 0, 0},
+		{"after WithProtocols", []Option{WithProtocols(OptNoConnect), WithOptionalProtocol(OptHeaderLeadingSpace)}, OptNoConnect | OptHeaderLeadingSpace, OptHeaderLeadingSpace},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			o := apply(tt.opts...)
+			if o.protocol != tt.wantProtocol || o.optionalProtocol != tt.wantOptional {
+				t.Errorf("protocol = %v, optionalProtocol = %v, want %v, %v", o.protocol, o.optionalProtocol, tt.wantProtocol, tt.wantOptional)
+			}
+		})
+	}
+}
+
+func TestWithMaxModifyActions(t *testing.T) {
+	testOptions(t, []optionsTestCase{
+		{"set", options{}, []Option{WithMaxModifyActions(12)}, options{maxModifyActions: 12}},
+		{"unlimited", options{maxModifyActions: 12}, []Option{WithMaxModifyActions(0)}, options{}},
+	})
+}
+
+func TestWithMaxModifyActionsSize(t *testing.T) {
+	testOptions(t, []optionsTestCase{
+		{"set", options{}, []Option{WithMaxModifyActionsSize(12)}, options{maxModifyActionsSize: 12}},
+		{"unlimited", options{maxModifyActionsSize: 12}, []Option{WithMaxModifyActionsSize(0)}, options{}},
+	})
+}
+
+func TestWithMaxSessions(t *testing.T) {
+	testOptions(t, []optionsTestCase{
+		{"set", options{}, []Option{WithMaxSessions(12)}, options{maxSessions: 12}},
+	})
+}

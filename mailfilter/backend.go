@@ -9,6 +9,7 @@ import (
 
 	"github.com/d--j/go-milter/internal/body"
 	"github.com/d--j/go-milter/internal/header"
+	"github.com/d--j/go-milter/internal/quirks"
 
 	"github.com/d--j/go-milter"
 	"github.com/d--j/go-milter/mailfilter/addr"
@@ -31,12 +32,25 @@ func (b *backend) decideOrContinue(stage DecisionAt, m milter.Modifier) (*milter
 			if b.transaction.decisionErr != nil {
 				return b.error(b.transaction.decisionErr)
 			}
+			if stage < DecisionAtData && b.deferDiscard(m) {
+				return milter.RespContinue, nil
+			}
 			response := b.transaction.response()
 			b.readyForNewMessage()
 			return response, nil
 		}
 	}
 	return milter.RespContinue, nil
+}
+
+// deferDiscard reports whether we should send the Discard decision of the current transaction only at the end of the
+// message instead of right away. See [WithStalwartDeferredDiscard].
+// This only works when the MTA sends us the end of the message: Stalwart before v1.1.1 does not do this when
+// [milter.OptNoBody] was negotiated.
+func (b *backend) deferDiscard(m milter.Modifier) bool {
+	daemon := b.transaction.mta.Daemon
+	return b.opts.deferDiscard && b.transaction.decision == Discard && quirks.IsStalwart(daemon) &&
+		(m.Protocol()&milter.OptNoBody == 0 || !quirks.StalwartSkipsEOBWithNoBody(daemon))
 }
 
 func (b *backend) error(err error) (*milter.Response, error) {
@@ -179,7 +193,7 @@ func (b *backend) RcptTo(rcptTo string, esmtpArgs string, m milter.Modifier) (*m
 				MTA:      &mtaCopy,
 				Connect:  &connectCopy,
 				Helo:     &heloCopy,
-				MailFrom: b.transaction.MailFrom().Copy(),
+				MailFrom: b.transaction.origMailFrom.Copy(),
 				RcptTo:   addr.NewRcptTo(rcptTo, esmtpArgs, m.Get(milter.MacroRcptMailer)),
 			})
 		}()
@@ -201,6 +215,9 @@ func (b *backend) RcptTo(rcptTo string, esmtpArgs string, m milter.Modifier) (*m
 				if r.Decision == Discard {
 					b.transaction.hasDecision = true
 					b.transaction.decision = Discard
+					if b.deferDiscard(m) {
+						return milter.RespContinue, nil
+					}
 				}
 				return decisionToResponse(r.Decision), nil
 			case <-ticker.C:

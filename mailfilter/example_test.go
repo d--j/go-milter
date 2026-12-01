@@ -48,20 +48,22 @@ func ExampleNew() {
 		mailfilter.WithDecisionAt(mailfilter.DecisionAtEndOfHeaders),
 	)
 	if err != nil {
-		log.Println(err)
+		log.Fatal(err)
 	}
 	log.Printf("Started milter on %s:%s", filter.Addr().Network(), filter.Addr().String())
 
 	// wait for SIGINT or SIGTERM
-	sig := make(chan os.Signal, 1)
-	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
-	go func() {
-		<-sig
-		log.Printf("Gracefully shutting down milter…")
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		filter.Shutdown(ctx)
-	}()
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	<-ctx.Done()
+	stop() // a second signal kills the program immediately
+
+	log.Printf("Gracefully shutting down milter…")
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := filter.Shutdown(shutdownCtx); err != nil {
+		log.Println(err)
+	}
 	// wait for the mail filter to end
 	filter.Wait()
 }

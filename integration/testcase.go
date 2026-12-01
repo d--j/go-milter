@@ -466,6 +466,7 @@ loop:
 }
 
 type TestCase struct {
+	RequiredTags []string
 	Transactions []*Transaction
 }
 
@@ -478,6 +479,18 @@ func ParseTestCase(filename string) (*TestCase, error) {
 		_ = f.Close()
 	}(f)
 	r := undoReader{Reader: textproto.NewReader(bufio.NewReader(f))}
+	var requiredTags []string
+	if line, err := r.ReadLine(); err == nil {
+		if after, ok := strings.CutPrefix(line, "REQUIRE "); ok {
+			requiredTags = strings.Fields(after)
+		} else {
+			r.UnreadLine()
+		}
+	} else if err != io.EOF {
+		return nil, err
+	} else {
+		r.UnreadLine()
+	}
 	var transactions []*Transaction
 	for {
 		line, err := r.ReadLine()
@@ -513,6 +526,7 @@ func ParseTestCase(filename string) (*TestCase, error) {
 	}
 
 	return &TestCase{
+		RequiredTags: requiredTags,
 		Transactions: transactions,
 	}, nil
 }

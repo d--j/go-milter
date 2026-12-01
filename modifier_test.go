@@ -7,6 +7,7 @@ import (
 	"io"
 	"math"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -160,6 +161,32 @@ func TestModifyAction_String(t *testing.T) {
 	}
 }
 
+func Test_parseModifyAct_doesNotAllocatePerNul(t *testing.T) {
+	// 1 MiB of NUL bytes would be split into 1M slices (24 MiB of slice headers)
+	data := make([]byte, 1024*1024)
+	for _, code := range []wire.ModifyActCode{wire.ActAddRcpt, wire.ActAddRcptPar, wire.ActChangeFrom, wire.ActAddHeader, wire.ActChangeHeader, wire.ActInsertHeader} {
+		msg := &wire.Message{Code: wire.Code(code), Data: data}
+		n := allocatedBytes(func() {
+			if _, err := parseModifyAct(msg); err == nil {
+				t.Fatal("expected an error")
+			}
+		})
+		if n > 64*1024 {
+			t.Errorf("parseModifyAct(%c) allocated %d bytes for a %d byte packet", code, n, len(data))
+		}
+	}
+}
+
+// allocatedBytes returns how many bytes f allocates on the heap
+func allocatedBytes(f func()) uint64 {
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	f()
+	runtime.ReadMemStats(&after)
+	return after.TotalAlloc - before.TotalAlloc
+}
+
 func Test_parseModifyAct(t *testing.T) {
 	tests := []struct {
 		name    string
@@ -194,6 +221,13 @@ func Test_parseModifyAct(t *testing.T) {
 		{"ActInsertHeader-err", &wire.Message{Code: wire.Code(wire.ActInsertHeader), Data: []byte{0, 0, 0, 1, 'S', 'u', 'b', 'j', 'e', 'c', 't', 0, 'v', 'a', 'l', 'u', 'e'}}, nil, true},
 		{"ActAddHeader-err", &wire.Message{Code: wire.Code(wire.ActInsertHeader), Data: []byte{'S', 'u', 'b', 'j', 'e', 'c', 't', 0, 'v', 'a', 'l', 'u', 'e'}}, nil, true},
 		{"unknown", &wire.Message{Code: wire.Code('?'), Data: []byte("\u0000")}, nil, true},
+		// a milter must not be able to make us split a packet full of NUL bytes into a huge slice
+		{"ActAddRcpt-many-nul", &wire.Message{Code: wire.Code(wire.ActAddRcpt), Data: make([]byte, 64*1024)}, nil, true},
+		{"ActAddRcptPar-many-nul", &wire.Message{Code: wire.Code(wire.ActAddRcptPar), Data: make([]byte, 64*1024)}, nil, true},
+		{"ActChangeFrom-many-nul", &wire.Message{Code: wire.Code(wire.ActChangeFrom), Data: make([]byte, 64*1024)}, nil, true},
+		{"ActAddHeader-many-nul", &wire.Message{Code: wire.Code(wire.ActAddHeader), Data: make([]byte, 64*1024)}, nil, true},
+		{"ActChangeHeader-many-nul", &wire.Message{Code: wire.Code(wire.ActChangeHeader), Data: make([]byte, 64*1024)}, nil, true},
+		{"ActInsertHeader-many-nul", &wire.Message{Code: wire.Code(wire.ActInsertHeader), Data: make([]byte, 64*1024)}, nil, true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -273,6 +307,7 @@ func Test_modifier_AddHeader(t *testing.T) {
 		{"invalid-name-5", fields{modifierStateReadWrite, AllClientSupportedActionMasks}, args{"", "Test"}, nil, true},
 		{"fixup-value-1", fields{modifierStateReadWrite, AllClientSupportedActionMasks}, args{"Subject", "Test\r\n Line2"}, &wire.Message{Code: wire.Code(wire.ActAddHeader), Data: []byte("Subject\000Test\n Line2\000")}, false},
 		{"fixup-value-2", fields{modifierStateReadWrite, AllClientSupportedActionMasks}, args{"Subject", "Test\u0000ing"}, &wire.Message{Code: wire.Code(wire.ActAddHeader), Data: []byte("Subject\000Test ing\000")}, false},
+		{"fixup-bare-cr", fields{modifierStateReadWrite, AllClientSupportedActionMasks}, args{"Subject", "Test\rX-Evil: yes"}, &wire.Message{Code: wire.Code(wire.ActAddHeader), Data: []byte("Subject\000Test\n\tX-Evil: yes\000")}, false},
 		{"err-too-long", fields{modifierStateReadWrite, AllClientSupportedActionMasks}, args{"Subject", strings.Repeat(".", int(DataSize64K))}, nil, true},
 	}
 	for _, tt := range tests {
@@ -440,7 +475,13 @@ func Test_modifier_ChangeHeader(t *testing.T) {
 		{"invalid-name-5", fields{modifierStateReadWrite, AllClientSupportedActionMasks}, args{1, "", "Test"}, nil, true},
 		{"fixup-value-1", fields{modifierStateReadWrite, AllClientSupportedActionMasks}, args{1, "Subject", "Test\r\n Line2"}, &wire.Message{Code: wire.Code(wire.ActChangeHeader), Data: []byte("\u0000\u0000\u0000\u0001Subject\000Test\n Line2\000")}, false},
 		{"fixup-value-2", fields{modifierStateReadWrite, AllClientSupportedActionMasks}, args{1, "Subject", "Test\u0000ing"}, &wire.Message{Code: wire.Code(wire.ActChangeHeader), Data: []byte("\u0000\u0000\u0000\u0001Subject\000Test ing\000")}, false},
+		{"fixup-bare-lf", fields{modifierStateReadWrite, AllClientSupportedActionMasks}, args{1, "Subject", "Test\nX-Evil: yes\r\n"}, &wire.Message{Code: wire.Code(wire.ActChangeHeader), Data: []byte("\u0000\u0000\u0000\u0001Subject\000Test\n\tX-Evil: yes\000")}, false},
 		{"err-too-long", fields{modifierStateReadWrite, AllClientSupportedActionMasks}, args{1, "Subject", strings.Repeat(".", int(DataSize64K))}, nil, true},
+		{"delete", fields{modifierStateReadWrite, AllClientSupportedActionMasks}, args{1, "Subject", ""}, &wire.Message{Code: wire.Code(wire.ActChangeHeader), Data: []byte("\u0000\u0000\u0000\u0001Subject\000\000")}, false},
+		{"err-only-line-breaks", fields{modifierStateReadWrite, AllClientSupportedActionMasks}, args{1, "Subject", "\r\n"}, nil, true},
+		{"err-only-whitespace-lines", fields{modifierStateReadWrite, AllClientSupportedActionMasks}, args{1, "Subject", "\n \t\n"}, nil, true},
+		{"whitespace-value", fields{modifierStateReadWrite, AllClientSupportedActionMasks}, args{1, "Subject", " \r\n"}, &wire.Message{Code: wire.Code(wire.ActChangeHeader), Data: []byte("\u0000\u0000\u0000\u0001Subject\000 \000")}, false},
+		{"fixup-whitespace-line", fields{modifierStateReadWrite, AllClientSupportedActionMasks}, args{1, "Subject", "Test\r\n\t\r\nX-Evil: yes"}, &wire.Message{Code: wire.Code(wire.ActChangeHeader), Data: []byte("\u0000\u0000\u0000\u0001Subject\000Test\n\tX-Evil: yes\000")}, false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -546,6 +587,7 @@ func Test_modifier_InsertHeader(t *testing.T) {
 		{"invalid-name-5", fields{modifierStateReadWrite, AllClientSupportedActionMasks}, args{1, "", "Test"}, nil, true},
 		{"fixup-value-1", fields{modifierStateReadWrite, AllClientSupportedActionMasks}, args{1, "Subject", "Test\r\n Line2"}, &wire.Message{Code: wire.Code(wire.ActInsertHeader), Data: []byte("\u0000\u0000\u0000\u0001Subject\000Test\n Line2\000")}, false},
 		{"fixup-value-2", fields{modifierStateReadWrite, AllClientSupportedActionMasks}, args{1, "Subject", "Test\u0000ing"}, &wire.Message{Code: wire.Code(wire.ActInsertHeader), Data: []byte("\u0000\u0000\u0000\u0001Subject\000Test ing\000")}, false},
+		{"fixup-bare-crlf", fields{modifierStateReadWrite, AllClientSupportedActionMasks}, args{1, "Subject", "Test\r\nX-Evil: yes"}, &wire.Message{Code: wire.Code(wire.ActInsertHeader), Data: []byte("\u0000\u0000\u0000\u0001Subject\000Test\n\tX-Evil: yes\000")}, false},
 		{"err-too-long", fields{modifierStateReadWrite, AllClientSupportedActionMasks}, args{1, "Subject", strings.Repeat(".", int(DataSize64K))}, nil, true},
 	}
 	for _, tt := range tests {

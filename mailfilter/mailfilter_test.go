@@ -294,6 +294,8 @@ func TestNew(t *testing.T) {
 		}, false},
 		{"decisionAt-err", args{"tcp", "127.0.0.1:", decider, []Option{WithDecisionAt(99)}}, want{}, true},
 		{"rcptToValidator-err", args{"tcp", "127.0.0.1:", decider, []Option{WithRcptToValidator(validatorAcceptAll), WithDecisionAt(DecisionAtConnect)}}, want{}, true},
+		{"rcptToValidator-err-helo", args{"tcp", "127.0.0.1:", decider, []Option{WithRcptToValidator(validatorAcceptAll), WithDecisionAt(DecisionAtHelo)}}, want{}, true},
+		{"rcptToValidator-err-mail-from", args{"tcp", "127.0.0.1:", decider, []Option{WithRcptToValidator(validatorAcceptAll), WithDecisionAt(DecisionAtMailFrom)}}, want{}, true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -602,5 +604,47 @@ func TestMailFilter_RcptToValidatorPanicWithoutCallback(t *testing.T) {
 	defer cancel()
 	if err := filter.Shutdown(shutdownCtx); err != nil {
 		t.Fatalf("filter.Shutdown failed: %v", err)
+	}
+}
+
+func TestMailFilter_ReadTimeoutAndMaxSessions(t *testing.T) {
+	accept := func(ctx context.Context, trx Trx) (Decision, error) {
+		return Accept, nil
+	}
+	filter, err := New("tcp", "127.0.0.1:0", accept, WithDecisionAt(DecisionAtConnect), WithReadTimeout(100*time.Millisecond), WithMaxSessions(1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer filter.Close()
+	client := milter.NewClient("tcp", filter.Addr().String())
+
+	first, err := client.Session(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer first.Close()
+	// WithMaxSessions(1): the filter does not negotiate with a second MTA connection while the first one is open
+	if second, err := milter.NewClient("tcp", filter.Addr().String(), milter.WithReadTimeout(50*time.Millisecond)).Session(nil); err == nil {
+		_ = second.Close()
+		t.Fatal("second session got negotiated despite WithMaxSessions(1)")
+	}
+	// WithReadTimeout: the filter closes the idle first session
+	time.Sleep(300 * time.Millisecond)
+	if _, err := first.Conn("localhost", milter.FamilyInet, 2525, "127.0.0.1"); err == nil {
+		t.Fatal("expected the filter to close the idle session")
+	}
+	// now there is room for another session
+	third, err := client.Session(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = third.Close()
+}
+
+func TestWithStalwartDeferredDiscard(t *testing.T) {
+	opt := options{}
+	WithStalwartDeferredDiscard()(&opt)
+	if !opt.deferDiscard {
+		t.Fatal("did not set deferDiscard")
 	}
 }

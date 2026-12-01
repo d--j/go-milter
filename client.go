@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"strings"
 	"time"
@@ -72,6 +73,9 @@ func NewClient(network, address string, opts ...Option) *Client {
 		protocol:       allClientSupportedProtocolMasks,
 		offeredMaxData: DataSize64K,
 		usedMaxData:    DataSize64K,
+		// generous defaults that keep a milter from making us use unbounded amounts of memory
+		maxModifyActions:     100_000,
+		maxModifyActionsSize: 256 * 1024 * 1024,
 		macrosByStage: [][]MacroName{
 			{MacroMTAFQDN, MacroDaemonName, MacroIfName, MacroIfAddr},                                                      // StageConnect
 			{MacroTlsVersion, MacroCipher, MacroCipherBits, MacroCertSubject, MacroCertIssuer},                             // StageHelo
@@ -175,6 +179,9 @@ func (c *Client) session(conn net.Conn, macros Macros) (*ClientSession, error) {
 		macros:         macros,
 		macrosByStages: make([][]string, StageEndMarker),
 		maxBodySize:    uint32(c.options.usedMaxData),
+
+		maxModifyActions:     c.options.maxModifyActions,
+		maxModifyActionsSize: c.options.maxModifyActionsSize,
 	}
 	if c.options.macrosByStage != nil {
 		copy(s.macrosByStages, c.options.macrosByStage)
@@ -223,6 +230,10 @@ type ClientSession struct {
 
 	maxBodySize        uint32
 	negotiatedBodySize uint32
+
+	// limits for the modification actions of one message, values < 1 mean no limit
+	maxModifyActions     int
+	maxModifyActionsSize int64
 
 	state       clientSessionState
 	skip        bool
@@ -341,7 +352,11 @@ func (s *ClientSession) negotiate(maximumVersion uint32, actionMask OptAction, p
 			if s.macrosByStages[MacroStage(stage)] != nil {
 				LogWarning("macros for stage %d were send multiple times: %q is overwriting %q", stage, requestedMacros, strings.Join(s.macrosByStages[MacroStage(stage)], " "))
 			}
-			s.macrosByStages[MacroStage(stage)] = parseRequestedMacros(requestedMacros)
+			macros, err := parseRequestedMacros(requestedMacros, maxMacrosPerStage)
+			if err != nil {
+				return s.errorOut(fmt.Errorf("milter: negotiate: macros for stage %d: %w", stage, err))
+			}
+			s.macrosByStages[MacroStage(stage)] = macros
 		}
 	}
 	for i := range s.macrosByStages {
@@ -910,9 +925,19 @@ func (s *ClientSession) Skip() bool {
 	return s.skip
 }
 
+// maxFinalActionSize is the read limit for the packet that ends the modification actions (e.g. a reply code)
+// once the size budget for modification actions is used up.
+const maxFinalActionSize = 64 * 1024
+
 func (s *ClientSession) readModifyActs() (modifyActs []ModifyAction, act *Action, err error) {
+	var size int64
 	for {
-		msg, err := wire.ReadPacket(s.conn, s.readTimeout)
+		// do not read packets that would not fit into the size budget anyway
+		readLimit := uint32(math.MaxUint32)
+		if s.maxModifyActionsSize > 0 {
+			readLimit = uint32(min(max(s.maxModifyActionsSize-size, 0)+maxFinalActionSize, math.MaxUint32))
+		}
+		msg, err := wire.ReadPacketMax(s.conn, s.readTimeout, readLimit)
 		if err != nil {
 			return nil, nil, fmt.Errorf("action read: %w", err)
 		}
@@ -920,9 +945,19 @@ func (s *ClientSession) readModifyActs() (modifyActs []ModifyAction, act *Action
 			continue
 		}
 
-		switch wire.ModifyActCode(msg.Code) {
+		switch code := wire.ModifyActCode(msg.Code); code {
 		case wire.ActAddRcpt, wire.ActDelRcpt, wire.ActReplBody, wire.ActChangeHeader, wire.ActInsertHeader,
 			wire.ActAddHeader, wire.ActChangeFrom, wire.ActQuarantine, wire.ActAddRcptPar:
+			if err := s.checkModifyActAllowed(code); err != nil {
+				return nil, nil, err
+			}
+			if s.maxModifyActions > 0 && len(modifyActs) >= s.maxModifyActions {
+				return nil, nil, fmt.Errorf("action read: milter sent more than %d modification actions", s.maxModifyActions)
+			}
+			size += int64(len(msg.Data)) + 1
+			if s.maxModifyActionsSize > 0 && size > s.maxModifyActionsSize {
+				return nil, nil, fmt.Errorf("action read: milter sent more than %d bytes of modification actions", s.maxModifyActionsSize)
+			}
 			modifyAct, err := parseModifyAct(msg)
 			if err != nil {
 				return nil, nil, err
@@ -937,6 +972,44 @@ func (s *ClientSession) readModifyActs() (modifyActs []ModifyAction, act *Action
 			return modifyActs, act, nil
 		}
 	}
+}
+
+// checkModifyActAllowed returns an error when the milter sends a modification action that it did not negotiate
+// (or that its protocol version does not have). Sendmail and Postfix also reject those.
+func (s *ClientSession) checkModifyActAllowed(code wire.ModifyActCode) error {
+	var needed OptAction
+	var minVersion uint32
+	switch code {
+	case wire.ActAddRcpt:
+		needed = OptAddRcpt
+	case wire.ActAddRcptPar:
+		needed, minVersion = OptAddRcptWithArgs, 6
+	case wire.ActDelRcpt:
+		needed = OptRemoveRcpt
+	case wire.ActReplBody:
+		needed = OptChangeBody
+	case wire.ActAddHeader:
+		needed = OptAddHeader
+	case wire.ActChangeHeader:
+		needed = OptChangeHeader
+	case wire.ActInsertHeader:
+		// libmilter's smfi_insheader needs SMFIF_ADDHDRS, our modifier also allows it with SMFIF_CHGHDRS
+		if s.actionOpts&(OptAddHeader|OptChangeHeader) == 0 {
+			return fmt.Errorf("action read: milter sent modification action %c that it did not negotiate", code)
+		}
+		return nil
+	case wire.ActChangeFrom:
+		needed, minVersion = OptChangeFrom, 6
+	case wire.ActQuarantine:
+		needed = OptQuarantine
+	}
+	if s.actionOpts&needed == 0 {
+		return fmt.Errorf("action read: milter sent modification action %c that it did not negotiate", code)
+	}
+	if s.version < minVersion {
+		return fmt.Errorf("action read: milter sent modification action %c that protocol version %d does not have", code, s.version)
+	}
+	return nil
 }
 
 // End sends the EOB message and resets session back to the state before Mail

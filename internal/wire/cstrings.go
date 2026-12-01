@@ -2,23 +2,35 @@ package wire
 
 import (
 	"bytes"
+	"errors"
+	"fmt"
 	"strings"
 )
 
 // NULL terminator
 const null = "\x00"
 
-// DecodeCStrings splits a C style strings into a Go string slice
+// ErrTooManyStrings is returned by [DecodeCStrings] when data contains more C style strings than allowed.
+var ErrTooManyStrings = errors.New("too many strings")
+
+// DecodeCStrings splits C style strings into a Go string slice.
 // The last C style string in data can optionally not be terminated with a null-byte.
-func DecodeCStrings(data []byte) []string {
+//
+// DecodeCStrings returns [ErrTooManyStrings] (and no strings) when data contains more than maxStrings strings.
+// It counts the strings before it splits data, so a packet full of null-bytes cannot make it allocate
+// a huge slice (each string costs a 16-byte string header, so splitting n bytes can cost 16n bytes of memory).
+func DecodeCStrings(data []byte, maxStrings int) ([]string, error) {
 	if len(data) == 0 {
-		return nil
+		return nil, nil
 	}
 	// strip the last null byte
 	if data[len(data)-1] == 0 {
 		data = data[0 : len(data)-1]
 	}
-	return strings.Split(string(data), null)
+	if n := bytes.Count(data, []byte{0}) + 1; n > maxStrings {
+		return nil, fmt.Errorf("%w: got %d, maximum is %d", ErrTooManyStrings, n, maxStrings)
+	}
+	return strings.Split(string(data), null), nil
 }
 
 // ReadCString reads and returns a C style string from []byte.

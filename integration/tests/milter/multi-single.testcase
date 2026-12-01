@@ -1,0 +1,13 @@
+# reject one
+TO <other-spammer@example.com>
+TO <allowed@example.com>
+DECISION ACCEPT
+TO <allowed@example.com> *
+# reject
+FROM <reject-single@example.com>
+DECISION CUSTOM@*
+550 5.7.1 We do not like you
+# accept
+TO <allowed@example.com>
+DECISION ACCEPT
+TO <allowed@example.com> *

@@ -34,6 +34,7 @@ func (r *Runner) Run() bool {
 	failedDir := false
 	tests := len(r.config.Tests)
 	i := 0
+	mtaSkipped := false
 	for _, dir := range r.config.TestDirs {
 		if prevMta != dir.MTA {
 			if prevMta != nil {
@@ -41,10 +42,21 @@ func (r *Runner) Run() bool {
 			}
 			LevelOneLogger.Print(dir.MTA)
 			prevMta = dir.MTA
+			mtaSkipped = false
 			if err := dir.MTA.Start(); err != nil {
-				LevelTwoLogger.Printf("ERR starting MTA %v", err)
-				return false
+				if !errors.Is(err, ErrMTASkipped) {
+					LevelTwoLogger.Printf("ERR starting MTA %v", err)
+					return false
+				}
+				mtaSkipped = true
 			}
+		}
+		if mtaSkipped {
+			for _, t := range dir.Tests {
+				i++
+				t.MarkSkipped("%03d/%03d SKIP", i, tests)
+			}
+			continue
 		}
 		activeDir = dir
 		LevelTwoLogger.Print(dir.Path)
@@ -63,6 +75,10 @@ func (r *Runner) Run() bool {
 		for _, t := range dir.Tests {
 			i++
 			LevelThreeLogger.Printf("%03d/%03d %s", i, tests, t.Filename)
+			if !t.HasRequiredTags() {
+				t.MarkSkipped("%03d/%03d SKIP (MTA does not have the tags %v)", i, tests, t.TestCase.RequiredTags)
+				continue
+			}
 			if !r.runTestCase(dir, t) {
 				return false
 			}
