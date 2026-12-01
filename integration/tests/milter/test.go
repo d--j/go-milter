@@ -1,9 +1,10 @@
 package main
 
 import (
+	"log"
+
 	"github.com/d--j/go-milter"
 	"github.com/d--j/go-milter/integration"
-	"log"
 )
 
 type ExampleBackend struct {
@@ -29,6 +30,9 @@ func (b *ExampleBackend) RcptTo(rcptTo string, _ string, m milter.Modifier) (*mi
 func (b *ExampleBackend) EndOfMessage(_ milter.Modifier) (*milter.Response, error) {
 	if b.from == "reject-me@example.com" {
 		return milter.RejectWithCodeAndReason(550, "5.7.1 We do not like you\nvery much, please go away")
+	}
+	if b.from == "reject-single@example.com" {
+		return milter.RejectWithCodeAndReason(550, "5.7.1 We do not like you")
 	}
 	return milter.RespAccept, nil
 }

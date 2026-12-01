@@ -43,8 +43,7 @@ func IsExpectedExitErr(err error) bool {
 	if err == nil {
 		return true
 	}
-	var e *exec.ExitError
-	if errors.As(err, &e) {
+	if e, ok := errors.AsType[*exec.ExitError](err); ok {
 		if e.Success() || e.ExitCode() == integration.ExitSkip {
 			return true
 		}

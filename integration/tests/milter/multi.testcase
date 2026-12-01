@@ -1,3 +1,4 @@
+REQUIRE reply-multiline
 # reject one
 TO <other-spammer@example.com>
 TO <allowed@example.com>

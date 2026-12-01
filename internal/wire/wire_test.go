@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"reflect"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 )
@@ -315,5 +317,41 @@ func TestReadPacket_Consecutive(t *testing.T) {
 	second, err := ReadPacket(client, time.Second)
 	if err != nil || second.Code != 'x' || !bytes.Equal(second.Data, []byte{'y'}) {
 		t.Fatalf("ReadPacket() second = %+v, %v", second, err)
+	}
+}
+
+func TestReadPacketMax(t *testing.T) {
+	tests := []struct {
+		name      string
+		data      []byte
+		maxLength uint32
+		want      *Message
+		wantErr   bool
+	}{
+		{"exactly max", []byte{0, 0, 0, 4, 't', 'e', 's', 't'}, 4, &Message{Code: 't', Data: []byte("est")}, false},
+		{"over max", []byte{0, 0, 0, 5, 't', 'e', 's', 't', 's'}, 4, nil, true},
+		// the data never arrives, the length alone gets the packet refused
+		{"huge length refused without data", []byte{0x10, 0, 0, 0}, 1024, nil, true},
+		{"max capped at 512 MB", []byte{0x20, 0, 0, 1}, math.MaxUint32, nil, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			client, server := net.Pipe()
+			defer client.Close()
+			go func() {
+				_, _ = server.Write(tt.data)
+				_ = server.Close()
+			}()
+			got, err := ReadPacketMax(client, time.Second, tt.maxLength)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("ReadPacketMax() error = %v, wantErr %v", err, tt.wantErr)
+			}
+			if err != nil && !strings.Contains(err.Error(), "reject to read") {
+				t.Errorf("ReadPacketMax() error = %v, want a refusal", err)
+			}
+			if !reflect.DeepEqual(got, tt.want) {
+				t.Errorf("ReadPacketMax() = %v, want %v", got, tt.want)
+			}
+		})
 	}
 }

@@ -2,10 +2,11 @@ package testtrx
 
 import (
 	"bytes"
-	"github.com/d--j/go-milter/internal/body"
 	"io"
 	"reflect"
 	"testing"
+
+	"github.com/d--j/go-milter/internal/body"
 
 	"github.com/d--j/go-milter/internal/header"
 	"github.com/d--j/go-milter/mailfilter"

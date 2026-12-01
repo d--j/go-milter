@@ -475,7 +475,7 @@ func (s *Session) Data(r io.Reader) error {
 			}
 		}
 		if s.QuarantineReason != nil {
-			log.Printf("[%s] milter quarantine reason %q", s.queueId, s.QuarantineReason)
+			log.Printf("[%s] milter quarantine reason %q", s.queueId, *s.QuarantineReason)
 			return nil
 		}
 		if replacedBody != nil {
@@ -658,6 +658,7 @@ func main() {
 	go sendQueue(nextHopAddr)
 
 	s := smtp.NewServer(&Backend{client: milter.NewClient("tcp", milterAddr)})
+	// no s.Close(): the process only ends via log.Fatal or SIGTERM, which skip defers anyway
 	s.Addr = mtaAddr
 	s.Domain = "localhost"
 	s.ReadTimeout = 10 * time.Second

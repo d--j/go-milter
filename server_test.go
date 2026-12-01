@@ -3,10 +3,14 @@ package milter
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
+	"reflect"
 	"strings"
+	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -635,5 +639,228 @@ func TestServer_OnPanicCallback(t *testing.T) {
 		if strings.Contains(msg, "panic") {
 			t.Fatalf("LogWarning should not be called when onPanicCallback is set, got %q", msg)
 		}
+	}
+}
+
+// scriptedListener returns the errors in errs from Accept, then real connections of ln.
+type scriptedListener struct {
+	net.Listener
+	mu      sync.Mutex
+	errs    []error
+	accepts int
+}
+
+func (l *scriptedListener) Accept() (net.Conn, error) {
+	l.mu.Lock()
+	l.accepts++
+	if len(l.errs) > 0 {
+		err := l.errs[0]
+		l.errs = l.errs[1:]
+		l.mu.Unlock()
+		return nil, err
+	}
+	l.mu.Unlock()
+	return l.Listener.Accept()
+}
+
+func (l *scriptedListener) acceptCount() int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.accepts
+}
+
+func waitFor(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timeout waiting for %s", what)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func TestServer_Serve_temporaryAcceptError(t *testing.T) {
+	t.Parallel()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tempErr := &net.OpError{Op: "accept", Net: "tcp", Err: syscall.EMFILE}
+	sl := &scriptedListener{Listener: ln, errs: []error{tempErr, tempErr}}
+	s := NewServer(WithMilter(func() Milter { return NoOpMilter{} }))
+	served := make(chan error, 1)
+	go func() { served <- s.Serve(sl) }()
+	// after two temporary errors, Serve keeps going and calls Accept a third time
+	waitFor(t, "third Accept call", func() bool { return sl.acceptCount() >= 3 })
+	select {
+	case err := <-served:
+		t.Fatalf("Serve() returned %v after a temporary error", err)
+	default:
+	}
+	// and it still serves connections
+	session, err := NewClient("tcp", ln.Addr().String()).Session(NewMacroBag())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = session.Close()
+	_ = s.Close()
+	select {
+	case err := <-served:
+		if err != nil {
+			t.Fatalf("Serve() = %v, want nil", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Serve() did not return after Close")
+	}
+}
+
+func TestServer_Serve_permanentAcceptError(t *testing.T) {
+	t.Parallel()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	permErr := errors.New("permanent")
+	sl := &scriptedListener{Listener: ln, errs: []error{permErr}}
+	s := NewServer(WithMilter(func() Milter { return NoOpMilter{} }))
+	defer s.Close()
+	if err := s.Serve(sl); !errors.Is(err, permErr) {
+		t.Fatalf("Serve() = %v, want %v", err, permErr)
+	}
+}
+
+func TestServer_MaxSessions(t *testing.T) {
+	t.Parallel()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sl := &scriptedListener{Listener: ln}
+	s := NewServer(WithMilter(func() Milter { return NoOpMilter{} }), WithMaxSessions(1))
+	defer s.Close()
+	go func() { _ = s.Serve(sl) }()
+
+	first, err := NewClient("tcp", ln.Addr().String()).Session(NewMacroBag())
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "first Accept", func() bool { return sl.acceptCount() >= 1 })
+	// the second connection succeeds (it is in the listen backlog) but the server does not accept it
+	second, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer second.Close()
+	time.Sleep(100 * time.Millisecond)
+	if got := sl.acceptCount(); got != 1 {
+		t.Fatalf("server called Accept %d times while the session limit was reached, want 1", got)
+	}
+	// when the first session ends, the server accepts the next connection
+	_ = first.Close()
+	waitFor(t, "second Accept", func() bool { return sl.acceptCount() >= 2 })
+}
+
+func TestNewServer_defaultLimits(t *testing.T) {
+	t.Parallel()
+	noop := WithMilter(func() Milter { return NoOpMilter{} })
+	s := NewServer(noop)
+	if s.options.readTimeout != DefaultServerReadTimeout {
+		t.Errorf("readTimeout = %v, want %v", s.options.readTimeout, DefaultServerReadTimeout)
+	}
+	if cap(s.sessionSlots) != DefaultServerMaxSessions {
+		t.Errorf("session slots = %d, want %d", cap(s.sessionSlots), DefaultServerMaxSessions)
+	}
+	s = NewServer(noop, WithReadTimeout(0), WithMaxSessions(0))
+	if s.options.readTimeout != 0 {
+		t.Errorf("readTimeout = %v, want 0", s.options.readTimeout)
+	}
+	if s.sessionSlots != nil {
+		t.Errorf("session slots = %d, want no limit", cap(s.sessionSlots))
+	}
+}
+
+func TestServer_idleSessionTimesOut(t *testing.T) {
+	t.Parallel()
+	w := newServerClient(t, NewMacroBag(), []Option{
+		WithMilter(func() Milter { return NoOpMilter{} }),
+		WithReadTimeout(100 * time.Millisecond),
+	}, nil)
+	t.Cleanup(w.Cleanup)
+	// the session is negotiated, now the MTA stays idle for longer than the read-timeout
+	time.Sleep(300 * time.Millisecond)
+	if _, err := w.session.Conn("localhost", FamilyInet, 2525, "127.0.0.1"); err == nil {
+		t.Fatal("expected the server to close the idle session")
+	}
+}
+
+func TestServer_activeSessionDoesNotTimeOut(t *testing.T) {
+	t.Parallel()
+	w := newServerClient(t, NewMacroBag(), []Option{
+		WithMilter(func() Milter { return NoOpMilter{} }),
+		WithReadTimeout(time.Second),
+	}, nil)
+	t.Cleanup(w.Cleanup)
+	time.Sleep(300 * time.Millisecond)
+	if _, err := w.session.Conn("localhost", FamilyInet, 2525, "127.0.0.1"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func Test_nextAcceptDelay(t *testing.T) {
+	t.Parallel()
+	var got []time.Duration
+	delay := time.Duration(0)
+	for range 10 {
+		delay = nextAcceptDelay(delay)
+		got = append(got, delay)
+	}
+	want := []time.Duration{5, 10, 20, 40, 80, 160, 320, 640, 1000, 1000}
+	for i := range want {
+		want[i] *= time.Millisecond
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("nextAcceptDelay() = %v, want %v", got, want)
+	}
+}
+
+// alwaysFailingListener returns err from every Accept call.
+type alwaysFailingListener struct {
+	net.Listener
+	err     error
+	accepts chan struct{}
+}
+
+func (l *alwaysFailingListener) Accept() (net.Conn, error) {
+	select {
+	case l.accepts <- struct{}{}:
+	default:
+	}
+	return nil, l.err
+}
+
+func TestServer_Serve_closeDuringAcceptBackOff(t *testing.T) {
+	t.Parallel()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fl := &alwaysFailingListener{Listener: ln, err: &net.OpError{Op: "accept", Net: "tcp", Err: syscall.EMFILE}, accepts: make(chan struct{}, 1)}
+	s := NewServer(WithMilter(func() Milter { return NoOpMilter{} }), WithMaxSessions(0))
+	served := make(chan error, 1)
+	go func() { served <- s.Serve(fl) }()
+	// after the third Accept call, Serve waits 20ms before it calls Accept again
+	<-fl.accepts
+	<-fl.accepts
+	<-fl.accepts
+	_ = s.Close()
+	select {
+	case err := <-served:
+		if err != nil {
+			t.Fatalf("Serve() = %v, want nil", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Serve() did not return after Close")
 	}
 }

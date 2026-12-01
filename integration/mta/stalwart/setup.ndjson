@@ -1,0 +1,15 @@
+{"@type":"create","object":"Role","value":{"role":{"description":"Integration test user","enabledPermissions":{"authenticate":true,"emailSend":true}}}}
+{"@type":"update","object":"Authentication","value":{"minPasswordStrength":"zero","minPasswordLength":1,"defaultUserRoleIds":{"#role":true}}}
+{"@type":"create","object":"MtaInboundThrottle","value":{"throttle":{"description":"Disabled placeholder so Stalwart does not create its default rate limits","enable":false,"key":{"remoteIp":true},"rate":{"count":1000000,"period":1000}}}}
+{"@type":"upsert","object":"NetworkListener","matchOn":["name"],"value":{"smtp":{"name":"smtp","protocol":"smtp","bind":{"127.0.0.1:%{MTA_PORT}":true},"useTls":true,"implicitTls":false}}}
+{"@type":"upsert","object":"MtaRoute","matchOn":["name"],"value":{"receiver":{"@type":"Relay","name":"receiver","host":"127.0.0.1","port":%{RECEIVER_PORT},"protocol":"smtp"}}}
+{"@type":"update","object":"MtaOutboundStrategy","value":{"route":{"else":"'receiver'","match":{}}}}
+{"@type":"create","object":"MtaMilter","value":{"milter":{"host":"127.0.0.1","port":%{MILTER_PORT},"protocolVersion":"v6","stages":{"connect":true,"ehlo":true,"mail":true,"rcpt":true,"data":true},"tempFailOnError":true,"enable":{"else":"true","match":{}}}}}
+{"@type":"update","object":"MtaStageConnect","value":{"hostname":{"else":"'mta.example.com'","match":{}}}}
+{"@type":"update","object":"MtaStageEhlo","value":{"rejectNonFqdn":{"else":"false","match":{}}}}
+{"@type":"update","object":"MtaStageAuth","value":{"require":{"else":"false","match":{}},"saslMechanisms":{"else":"[plain, login]","match":{}},"mustMatchSender":{"else":"false","match":{}}}}
+{"@type":"update","object":"MtaStageRcpt","value":{"allowRelaying":{"else":"true","match":{}}}}
+{"@type":"update","object":"MtaStageData","value":{"addReceivedHeader":{"else":"true","match":{}},"addAuthResultsHeader":{"else":"false","match":{}},"addMessageIdHeader":{"else":"false","match":{}},"addReceivedSpfHeader":{"else":"false","match":{}},"addReturnPathHeader":{"else":"false","match":{}},"addDateHeader":{"else":"false","match":{}},"addDeliveredToHeader":false,"enableSpamFilter":{"else":"false","match":{}},"dkimSignDomain":{"else":"false","match":{}}}}
+{"@type":"update","object":"SpamSettings","value":{"enable":false}}
+{"@type":"update","object":"SenderAuth","value":{"spfFromVerify":{"else":"disable","match":{}},"spfEhloVerify":{"else":"disable","match":{}},"reverseIpVerify":{"else":"disable","match":{}},"dmarcVerify":{"else":"disable","match":{}},"dkimVerify":{"else":"disable","match":{}},"arcVerify":{"else":"disable","match":{}}}}
+{"@type":"create","object":"Tracer","value":{"stdout":{"@type":"Stdout","enable":true,"ansi":false,"level":"info","buffered":false}}}

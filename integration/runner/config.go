@@ -203,8 +203,7 @@ func expandTestDirs(in []string) (dirs []string, err error) {
 		}
 		pkg, err := ctxt.ImportDir(candidate, 0)
 		if err != nil {
-			var noGoError *build.NoGoError
-			if errors.As(err, &noGoError) {
+			if _, ok := errors.AsType[*build.NoGoError](err); ok {
 				err = filepath.WalkDir(candidate, func(path string, d fs.DirEntry, err error) error {
 					if err == nil && candidate != path && d.IsDir() {
 						in = append(in, path)

@@ -3,6 +3,8 @@ package testtrx
 
 import (
 	"bytes"
+	"io"
+
 	"github.com/d--j/go-milter/internal/body"
 	"github.com/d--j/go-milter/internal/header"
 	"github.com/d--j/go-milter/internal/rcptto"
@@ -11,7 +13,6 @@ import (
 	header2 "github.com/d--j/go-milter/mailfilter/header"
 	"github.com/d--j/go-milter/milterutil"
 	"golang.org/x/text/transform"
-	"io"
 )
 
 // Trx implements [mailfilter.Trx] for unit tests.

@@ -17,11 +17,12 @@ func msg(code wire.Code, data []byte) *wire.Message {
 
 func Test_milterSession_negotiate(t *testing.T) {
 	type fields struct {
-		milterVersion  uint32
-		milterActions  OptAction
-		milterProtocol OptProtocol
-		callback       NegotiationCallbackFunc
-		macroRequests  macroRequests
+		milterVersion          uint32
+		milterActions          OptAction
+		milterProtocol         OptProtocol
+		milterOptionalProtocol OptProtocol
+		callback               NegotiationCallbackFunc
+		macroRequests          macroRequests
 	}
 
 	tests := []struct {
@@ -41,6 +42,14 @@ func Test_milterSession_negotiate(t *testing.T) {
 			return milterVersion, OptAddHeader, OptNoConnect, DataSize64K, nil
 		}}, msg(wire.CodeOptNeg, []byte{0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0}), msg(wire.CodeOptNeg, []byte{0, 0, 0, 6, 0, 0, 0, 1, 0, 0, 0, 1}), false},
 		{"negotiation macros", fields{milterActions: OptSetMacros, macroRequests: macroRequests{{"j", "_"}, {"i"}}}, msg(wire.CodeOptNeg, []byte{0, 0, 0, 2, 0, 0, 1, 0, 0, 0, 0, 0}), msg(wire.CodeOptNeg, []byte{0, 0, 0, 2, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 'j', ' ', '_', 0, 0, 0, 0, 1, 'i', 0}), false},
+		{"set macros is optional", fields{milterActions: OptAddHeader | OptSetMacros, macroRequests: macroRequests{{"j"}}}, msg(wire.CodeOptNeg, []byte{0, 0, 0, 6, 0, 0, 0, 1, 0, 0, 0, 0}), msg(wire.CodeOptNeg, []byte{0, 0, 0, 6, 0, 0, 0, 1, 0, 0, 0, 0}), false},
+		{"other actions are required", fields{milterActions: OptAddHeader | OptChangeFrom}, msg(wire.CodeOptNeg, []byte{0, 0, 0, 6, 0, 0, 0, 1, 0, 0, 0, 0}), nil, true},
+		{"skip and no-reply options are optional", fields{milterProtocol: OptNoBody | OptNoConnReply | OptNoUnknown}, msg(wire.CodeOptNeg, []byte{0, 0, 0, 6, 0, 0, 0, 0, 0, 0, 0, 0x42}), msg(wire.CodeOptNeg, []byte{0, 0, 0, 6, 0, 0, 0, 0, 0, 0, 0, 0}), false},
+		{"offered skip options get negotiated", fields{milterProtocol: OptNoBody | OptNoEOH}, msg(wire.CodeOptNeg, []byte{0, 0, 0, 6, 0, 0, 0, 0, 0, 0, 0, 0x42}), msg(wire.CodeOptNeg, []byte{0, 0, 0, 6, 0, 0, 0, 0, 0, 0, 0, 0x40}), false},
+		{"leading space is required", fields{milterProtocol: OptHeaderLeadingSpace}, msg(wire.CodeOptNeg, []byte{0, 0, 0, 6, 0, 0, 0, 0, 0, 0, 0, 0x42}), nil, true},
+		{"leading space can be optional", fields{milterProtocol: OptHeaderLeadingSpace, milterOptionalProtocol: OptHeaderLeadingSpace}, msg(wire.CodeOptNeg, []byte{0, 0, 0, 6, 0, 0, 0, 0, 0, 0, 0, 0x42}), msg(wire.CodeOptNeg, []byte{0, 0, 0, 6, 0, 0, 0, 0, 0, 0, 0, 0}), false},
+		{"optional leading space gets negotiated", fields{milterProtocol: OptHeaderLeadingSpace, milterOptionalProtocol: OptHeaderLeadingSpace}, msg(wire.CodeOptNeg, []byte{0, 0, 0, 6, 0, 0, 0, 0, 0, 0x10, 0, 0}), msg(wire.CodeOptNeg, []byte{0, 0, 0, 6, 0, 0, 0, 0, 0, 0x10, 0, 0}), false},
+		{"rcpt rej is required", fields{milterProtocol: OptRcptRej}, msg(wire.CodeOptNeg, []byte{0, 0, 0, 6, 0, 0, 0, 0, 0, 0, 0, 0x42}), nil, true},
 	}
 	for _, tt_ := range tests {
 		t.Run(tt_.name, func(t *testing.T) {
@@ -51,7 +60,7 @@ func Test_milterSession_negotiate(t *testing.T) {
 			if milterVersion == 0 {
 				milterVersion = MaxServerProtocolVersion
 			}
-			gotR, err := m.negotiate(tt.msg, milterVersion, tt.fields.milterActions, tt.fields.milterProtocol, tt.fields.callback, tt.fields.macroRequests, 0)
+			gotR, err := m.negotiate(tt.msg, milterVersion, tt.fields.milterActions, tt.fields.milterProtocol, tt.fields.milterOptionalProtocol, tt.fields.callback, tt.fields.macroRequests, 0)
 			if (err != nil) != tt.wantErr {
 				t.Errorf("processMsg() error = %v, wantErr %v", err, tt.wantErr)
 				return
@@ -608,6 +617,13 @@ func Test_milterSession_processMsg(t *testing.T) {
 		{"conn missing family", fields{backend: def}, msg(wire.CodeConn, []byte{'h', 0}), nil, true},
 		{"mail not terminated", fields{backend: def}, msg(wire.CodeMail, []byte{'<', 'a', '>'}), nil, true},
 		{"rcpt not terminated", fields{backend: def}, msg(wire.CodeRcpt, []byte{'<', 'a', '>'}), nil, true},
+		// a peer must not be able to make us split a packet full of NUL bytes into a huge slice
+		{"header too many strings", fields{backend: def}, msg(wire.CodeHeader, []byte("To\x00<>\x00extra\x00")), nil, true},
+		{"header only nul bytes", fields{backend: def}, msg(wire.CodeHeader, bytes.Repeat([]byte{0}, 64*1024)), nil, true},
+		{"mail max esmtp args", fields{backend: def}, msg(wire.CodeMail, append([]byte("<a>\x00"), bytes.Repeat([]byte("A\x00"), maxESMTPArgs)...)), cont, false},
+		{"mail too many esmtp args", fields{backend: def}, msg(wire.CodeMail, append([]byte("<a>\x00"), bytes.Repeat([]byte{0}, 64*1024)...)), nil, true},
+		{"rcpt too many esmtp args", fields{backend: def}, msg(wire.CodeRcpt, append([]byte("<a>\x00"), bytes.Repeat([]byte{0}, 64*1024)...)), nil, true},
+		{"macro too many strings", fields{backend: def}, msg(wire.CodeMacro, append([]byte{byte(wire.CodeMail)}, bytes.Repeat([]byte{0}, 64*1024)...)), nil, true},
 	}
 	for _, tt_ := range tests {
 		t.Run(tt_.name, func(t *testing.T) {

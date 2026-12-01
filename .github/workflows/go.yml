@@ -31,6 +31,9 @@ jobs:
       - name: Build
         run: go build -v ./...
 
+      - name: Check README example is in sync with examples/mailfilter/main.go
+        run: go tool -modfile=tools/go.mod embedmd -d README.md
+
       - name: Build and test for 32-bit platforms
         run: |
           GOARCH=386 go vet ./...
@@ -47,10 +50,26 @@ jobs:
         uses: shogo82148/actions-goveralls@v1
         with:
           path-to-profile: profile.cov
-          ignore: "cmd/log-milter/main.go,cmd/log-milter/milter.go,cmd/milter-check/main.go,internal/wire/wire_string.go"
+          ignore: "examples/mailfilter/main.go,cmd/log-milter/main.go,cmd/log-milter/milter.go,cmd/milter-check/main.go,internal/wire/wire_string.go"
 
       - name: Install Postfix
         run: sudo -n -- apt-get update -q && sudo -n -- apt-get install -y postfix sasl2-bin libsasl2-2 libsasl2-modules ssl-cert cpio courier-authlib
 
+      # integration/mta/stalwart/mta.sh downloads Stalwart (~110 MB) into this directory
+      - name: Restore Stalwart
+        id: stalwart-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: ~/.cache/go-milter-integration
+          key: stalwart-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('integration/mta/stalwart/release.sh') }}
+
       - name: Integration Test
         run: cd integration && SKIP_POSTFIX_AUTH=1 go run github.com/d--j/go-milter/integration/runner ./tests
+
+      # also save the download when the integration tests failed
+      - name: Save Stalwart
+        if: always() && steps.stalwart-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ~/.cache/go-milter-integration
+          key: ${{ steps.stalwart-cache.outputs.cache-primary-key }}

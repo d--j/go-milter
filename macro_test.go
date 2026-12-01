@@ -1,7 +1,9 @@
 package milter
 
 import (
+	"errors"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 )
@@ -517,24 +519,50 @@ func Test_newMacroStages(t *testing.T) {
 
 func Test_parseRequestedMacros(t *testing.T) {
 	tests := []struct {
-		name string
-		str  string
-		want []string
+		name      string
+		str       string
+		maxMacros int
+		want      []string
+		wantErr   bool
 	}{
-		{"empty", "", []string{}},
-		{"spaces", "   \t,,", []string{}},
-		{"single", "{auth_authen}", []string{"{auth_authen}"}},
-		{"single2", "  {auth_authen},  ", []string{"{auth_authen}"}},
-		{"multiple", "  {auth_authen}, {auth_authen} j ", []string{"{auth_authen}", "{auth_authen}", "j"}},
+		{"empty", "", 10, []string{}, false},
+		{"spaces", "   \t,,", 10, []string{}, false},
+		{"single", "{auth_authen}", 10, []string{"{auth_authen}"}, false},
+		{"single2", "  {auth_authen},  ", 10, []string{"{auth_authen}"}, false},
+		{"multiple", "  {auth_authen}, {auth_authen} j ", 10, []string{"{auth_authen}", "{auth_authen}", "j"}, false},
+		{"exactly max", "a,b c", 3, []string{"a", "b", "c"}, false},
+		{"too many", "a,b c,d", 3, nil, true},
+		{"too many separators only count fields", strings.Repeat(",", 1000) + "a", 1, []string{"a"}, false},
+		{"huge list", strings.Repeat("a,", 100000), maxMacrosPerStage, nil, true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			ltt := tt
 			t.Parallel()
-			if got := parseRequestedMacros(ltt.str); !reflect.DeepEqual(got, ltt.want) {
+			got, err := parseRequestedMacros(ltt.str, ltt.maxMacros)
+			if (err != nil) != ltt.wantErr {
+				t.Fatalf("parseRequestedMacros() error = %v, wantErr %v", err, ltt.wantErr)
+			}
+			if err != nil && !errors.Is(err, errTooManyMacros) {
+				t.Errorf("parseRequestedMacros() error = %v, want errTooManyMacros", err)
+			}
+			if !reflect.DeepEqual(got, ltt.want) {
 				t.Errorf("parseRequestedMacros() = %v, want %v", got, ltt.want)
 			}
 		})
+	}
+}
+
+func Test_parseRequestedMacros_doesNotAllocatePerField(t *testing.T) {
+	// 1M macro names would cost 16 MiB of string headers (and more for the spans FieldsFunc collects)
+	str := strings.Repeat("a,", 1024*1024)
+	n := allocatedBytes(func() {
+		if _, err := parseRequestedMacros(str, maxMacrosPerStage); err == nil {
+			t.Fatal("expected an error")
+		}
+	})
+	if n > 64*1024 {
+		t.Errorf("parseRequestedMacros() allocated %d bytes for a %d byte list", n, len(str))
 	}
 }
 

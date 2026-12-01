@@ -16,6 +16,7 @@ type options struct {
 	maxVersion                  uint32
 	actions                     OptAction
 	protocol                    OptProtocol
+	optionalProtocol            OptProtocol
 	dialer                      Dialer
 	readTimeout, writeTimeout   time.Duration
 	offeredMaxData, usedMaxData DataSize
@@ -23,6 +24,9 @@ type options struct {
 	newMilter                   NewMilterFunc
 	negotiationCallback         NegotiationCallbackFunc
 	onPanicCallback             PanicCallback
+	maxModifyActions            int
+	maxModifyActionsSize        int64
+	maxSessions                 int
 }
 
 // Option can be used to configure [Client] and [Server].
@@ -59,6 +63,7 @@ func WithActions(actions OptAction) Option {
 func WithProtocol(protocol OptProtocol) Option {
 	return func(h *options) {
 		h.protocol = h.protocol | protocol
+		h.optionalProtocol = h.optionalProtocol & ^protocol
 	}
 }
 
@@ -66,6 +71,7 @@ func WithProtocol(protocol OptProtocol) Option {
 func WithoutProtocol(protocol OptProtocol) Option {
 	return func(h *options) {
 		h.protocol = h.protocol & ^protocol
+		h.optionalProtocol = h.optionalProtocol & ^protocol
 	}
 }
 
@@ -75,6 +81,27 @@ func WithoutProtocol(protocol OptProtocol) Option {
 func WithProtocols(protocol OptProtocol) Option {
 	return func(h *options) {
 		h.protocol = protocol
+		h.optionalProtocol = 0
+	}
+}
+
+// WithOptionalProtocol adds protocol to the protocol features your [Milter] requests, but only if the MTA offers them.
+// When the MTA does not offer them, the negotiation still succeeds without them
+// (normally the negotiation fails when the MTA does not offer a requested protocol feature).
+// Use [WithDynamicMilter] to learn which protocol features were negotiated.
+//
+// The options that only tell the MTA to not send events or not to wait for replies ([OptNoConnect], [OptNoConnReply] etc.)
+// are always optional. Use this e.g. for [OptHeaderLeadingSpace] when your [Milter] can handle header values with
+// a swallowed leading space.
+//
+// [WithProtocol] and [WithProtocols] make protocol features required again, so use this option after them.
+//
+// This is a [Server] only [Option]. When you use [WithNegotiationCallback], your callback gets protocol as part of
+// the milterProtocol argument and needs to decide on its own which features are optional.
+func WithOptionalProtocol(protocol OptProtocol) Option {
+	return func(h *options) {
+		h.protocol = h.protocol | protocol
+		h.optionalProtocol = h.optionalProtocol | protocol
 	}
 }
 
@@ -96,11 +123,25 @@ func WithDialer(dialer Dialer) Option {
 
 // WithReadTimeout sets the read-timeout for all read operations of this [Client] or [Server].
 // For Client the default is a read-timeout of 10 seconds.
-// For Server the default is a read-timeout of 0 seconds (no timeout). This is because the MTA sends milter messages
-// when the SMTP client sends data. To not artificially break the MTA/SMTP client connection, we do not set a read timeout.
+// For Server the default is [DefaultServerReadTimeout] (1 hour and 5 minutes). The MTA sends milter messages
+// when the SMTP client sends data, so the timeout needs to be longer than the time the MTA waits for the
+// next SMTP command (Sendmail: 1 hour, Postfix: 5 minutes by default). Without a timeout, a peer that connects
+// and then sends nothing would keep its session open forever. A timeout of 0 disables the read-timeout.
 func WithReadTimeout(timeout time.Duration) Option {
 	return func(h *options) {
 		h.readTimeout = timeout
+	}
+}
+
+// WithMaxSessions sets the maximum number of concurrent sessions of a [Server] (over all its listeners).
+// When the limit is reached, the [Server] stops accepting connections until a session ends;
+// new connections wait in the listen backlog of the operating system.
+// The default is [DefaultServerMaxSessions] (1000). A value smaller than 1 removes the limit.
+//
+// This is a [Server] only [Option].
+func WithMaxSessions(maxSessions int) Option {
+	return func(h *options) {
+		h.maxSessions = maxSessions
 	}
 }
 
@@ -115,7 +156,8 @@ func WithWriteTimeout(timeout time.Duration) Option {
 // WithOfferedMaxData sets the [DataSize] that your MTA wants to offer to milters.
 // The milter needs to accept this offer in protocol negotiation for it to become effective.
 // This is just an indication to the milter that it can send bigger packages.
-// This library does not care what value was negotiated and always accepts packages of up to 512 MB.
+// This library does not care what value was negotiated and always accepts packages of up to 512 MB
+// (modification actions are also limited by [WithMaxModifyActionsSize]).
 //
 // This is a [Client] only [Option].
 func WithOfferedMaxData(offeredMaxData DataSize) Option {
@@ -135,6 +177,32 @@ func WithOfferedMaxData(offeredMaxData DataSize) Option {
 func WithUsedMaxData(usedMaxData DataSize) Option {
 	return func(h *options) {
 		h.usedMaxData = usedMaxData
+	}
+}
+
+// WithMaxModifyActions sets the maximum number of modification actions (add header, add recipient, …)
+// the [Client] accepts from the milter for one message. [ClientSession.End] returns an error when the milter
+// sends more. The default is 100,000. A value smaller than 1 removes the limit.
+//
+// This is a [Client] only [Option].
+func WithMaxModifyActions(maxActions int) Option {
+	return func(h *options) {
+		h.maxModifyActions = maxActions
+	}
+}
+
+// WithMaxModifyActionsSize sets the maximum number of bytes of modification actions
+// (the sum of the packet sizes, including body replacements) the [Client] accepts from the milter for one message.
+// [ClientSession.End] returns an error when the milter sends more.
+// The [Client] keeps all modification actions of a message in memory,
+// so this limits how much memory a milter can make the [Client] use.
+// The default is 256 MB. A value smaller than 1 removes the limit
+// (single packets are still limited to 512 MB).
+//
+// This is a [Client] only [Option].
+func WithMaxModifyActionsSize(maxSize int64) Option {
+	return func(h *options) {
+		h.maxModifyActionsSize = maxSize
 	}
 }
 

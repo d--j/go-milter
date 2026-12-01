@@ -1,0 +1,4 @@
+{"@type":"create","object":"Certificate","value":{"cert":{"certificate":{"@type":"File","filePath":"%{SCRATCH_DIR}/cert.pem"},"privateKey":{"@type":"File","filePath":"%{SCRATCH_DIR}/key.pem"}}}}
+{"@type":"upsert","object":"Domain","matchOn":["name"],"value":{"dom":{"name":"example.com","allowRelaying":true,"certificateManagement":{"@type":"Manual"},"dkimManagement":{"@type":"Manual"},"dnsManagement":{"@type":"Manual"}}}}
+{"@type":"update","object":"SystemSettings","value":{"defaultHostname":"mta.example.com","defaultDomainId":"#dom","defaultCertificateId":"#cert"}}
+{"@type":"upsert","object":"Account","matchOn":["name"],"value":{"u1":{"@type":"User","name":"user1","domainId":"#dom","credentials":{"0":{"@type":"Password","secret":"password1"}}},"u2":{"@type":"User","name":"user2","domainId":"#dom","credentials":{"0":{"@type":"Password","secret":"password2"}}}}}

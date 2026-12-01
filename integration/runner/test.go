@@ -47,10 +47,18 @@ func (t *TestDir) Start() error {
 	if err := Build(t.Path, exe); err != nil {
 		return err
 	}
-	expectedTransactions := len(t.Tests)
+	expectedTransactions := 0
+	for _, test := range t.Tests {
+		if test.HasRequiredTags() {
+			expectedTransactions++
+		}
+	}
 	// mock smtp creates a new connection after STARTTLS
 	if t.MTA.HasTag("mta-mock") {
 		for _, test := range t.Tests {
+			if !test.HasRequiredTags() {
+				continue
+			}
 			for _, trx := range test.TestCase.Transactions {
 				for _, step := range trx.InputSteps {
 					if step.What == "STARTTLS" {
@@ -62,8 +70,7 @@ func (t *TestDir) Start() error {
 	}
 	t.cmd = exec.Command(exe, "-network", "tcp", "-address", fmt.Sprintf(":%d", t.Config.MilterPort), "-tags", strings.Join(t.MTA.tags, " "), "-expected-backends", fmt.Sprintf("%d", expectedTransactions))
 	ctx, cancel := context.WithCancel(context.Background())
-	t.wg.Add(1)
-	go func() {
+	t.wg.Go(func() {
 		b, err := t.cmd.CombinedOutput()
 		t.m.Lock()
 		t.startErr = err
@@ -77,16 +84,14 @@ func (t *TestDir) Start() error {
 		if failed || failedTest {
 			LevelTwoLogger.Printf("DIR %s output\n%s", t.Path, b)
 		}
-		t.wg.Done()
 		cancel()
-	}()
+	})
 	time.Sleep(time.Second)
 	t.m.Lock()
 	err = t.startErr
 	t.m.Unlock()
 	if err != nil {
-		var e *exec.ExitError
-		if errors.As(err, &e) {
+		if e, ok := errors.AsType[*exec.ExitError](err); ok {
 			if e.ExitCode() == integration.ExitSkip {
 				return ErrTestSkipped
 			}
@@ -148,6 +153,16 @@ func (t *TestCase) MarkFailed(format string, v ...any) {
 	if t.smtpData != nil {
 		LevelThreeLogger.Printf("SMTP transaction:\n%s", t.smtpData.String())
 	}
+}
+
+// HasRequiredTags returns true when the MTA of t has all tags the test case requires
+func (t *TestCase) HasRequiredTags() bool {
+	for _, tag := range t.TestCase.RequiredTags {
+		if !t.parent.MTA.HasTag(tag) {
+			return false
+		}
+	}
+	return true
 }
 
 func (t *TestCase) MarkSkipped(format string, v ...any) {
@@ -272,8 +287,7 @@ func (t *TestCase) Send(steps []*integration.InputStep) (uint16, string, integra
 		case "TO":
 			if err := t.Client.Rcpt(step.Addr); err != nil {
 				// do not stop test when milter rejects a recipient
-				var sErr *textproto.Error
-				if errors.As(err, &sErr) {
+				if _, ok := errors.AsType[*textproto.Error](err); ok {
 					continue
 				}
 				return smtpErr(err, integration.StepTo)
@@ -309,8 +323,7 @@ func (t *TestCase) Send(steps []*integration.InputStep) (uint16, string, integra
 }
 
 func smtpErr(err error, step integration.DecisionStep) (uint16, string, integration.DecisionStep, error) {
-	var sErr *textproto.Error
-	if errors.As(err, &sErr) {
+	if sErr, ok := errors.AsType[*textproto.Error](err); ok {
 		msg := sErr.Msg
 		if strings.HasPrefix(msg, "(!!!)") && strings.HasSuffix(msg, "(!!!)") {
 			// the mock milter encodes the error message in a special way

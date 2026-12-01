@@ -16,6 +16,17 @@ import (
 
 var errCloseSession = errors.New("stop current milter processing")
 
+// Upper limits for the number of NUL-terminated strings in one packet of the MTA.
+// They keep a peer from making us split a huge packet full of NUL bytes into a huge slice of strings.
+const (
+	// maxESMTPArgs is the maximum number of ESMTP arguments of a MAIL FROM or RCPT TO command.
+	// An SMTP command line is 512 bytes long (RFC 5321 section 4.5.3.1.4) and every argument
+	// needs at least two bytes, so no real SMTP command comes near this limit.
+	maxESMTPArgs = 1024
+	// maxMacroStrings is the maximum number of strings in a macro packet (macro names and values).
+	maxMacroStrings = 2 * maxMacrosPerStage
+)
+
 // serverSession keeps session state during MTA communication
 type serverSession struct {
 	server      *Server
@@ -28,6 +39,8 @@ type serverSession struct {
 	backendId   uint64
 	mu          sync.Mutex
 	modifier    *modifier
+	// currentCommand is the code of the command we are processing right now
+	currentCommand wire.Code
 }
 
 // init sets up the internal state of the session
@@ -59,10 +72,28 @@ func (m *serverSession) writePacket(msg *wire.Message) error {
 	if conn == nil {
 		return errCloseSession
 	}
+	msg = m.applyMTAWorkarounds(msg)
+	if msg == nil {
+		return nil
+	}
 	return wire.WritePacket(conn, msg, m.server.options.writeTimeout)
 }
 
-func (m *serverSession) negotiate(msg *wire.Message, milterVersion uint32, milterActions OptAction, milterProtocol OptProtocol, callback NegotiationCallbackFunc, macroRequests macroRequests, usedMaxData DataSize) (*Response, error) {
+// optionalActions are actions that the default negotiation requests when the MTA offers them, but that do not make the
+// negotiation fail when the MTA does not offer them.
+// Macro requests are only a hint for the MTA; a [Milter] cannot rely on them anyway (see [WithMacroRequest]).
+const optionalActions = OptSetMacros
+
+// optionalProtocol are protocol options that the default negotiation requests when the MTA offers them, but that do not
+// make the negotiation fail when the MTA does not offer them.
+// These options only tell the MTA to not send events or to not wait for replies the [Milter] does not care about.
+// They are optimizations: when they are not negotiated, the MTA sends the events anyway, and we reply to them
+// (with [RespContinue] if the [Milter] backend did not return a [Response]).
+// libmilter does the same for the no-reply options (it replies on its own when the MTA does not offer them) and for
+// [OptNoData] and [OptNoUnknown]. Unlike libmilter we also do not fail the negotiation for the other skip options.
+const optionalProtocol = OptNoConnect | OptNoHelo | OptNoMailFrom | OptNoRcptTo | OptNoBody | OptNoHeaders | OptNoEOH | OptNoUnknown | OptNoData | OptNoReplies
+
+func (m *serverSession) negotiate(msg *wire.Message, milterVersion uint32, milterActions OptAction, milterProtocol, milterOptionalProtocol OptProtocol, callback NegotiationCallbackFunc, macroRequests macroRequests, usedMaxData DataSize) (*Response, error) {
 	if msg.Code != wire.CodeOptNeg {
 		return nil, fmt.Errorf("milter: negotiate: unexpected package with code %c", msg.Code)
 	}
@@ -94,12 +125,12 @@ func (m *serverSession) negotiate(msg *wire.Message, milterVersion uint32, milte
 			return nil, fmt.Errorf("milter: negotiate: unsupported protocol version: %d", mtaVersion)
 		}
 		m.version = mtaVersion
-		if milterActions&mtaActionMask != milterActions {
-			return nil, fmt.Errorf("milter: negotiate: MTA does not offer required actions. offered: %q requested: %q", mtaActionMask, milterActions)
+		if requiredActions := milterActions & ^optionalActions; requiredActions&mtaActionMask != requiredActions {
+			return nil, fmt.Errorf("milter: negotiate: MTA does not offer required actions. offered: %q missing: %q", mtaActionMask, requiredActions & ^mtaActionMask)
 		}
 		m.actions = milterActions & mtaActionMask
-		if milterProtocol&mtaProtoMask != milterProtocol {
-			return nil, fmt.Errorf("milter: negotiate: MTA does not offer required protocol options. offered: %q requested: %q", mtaProtoMask, milterProtocol)
+		if requiredProtocol := milterProtocol & ^optionalProtocol & ^milterOptionalProtocol; requiredProtocol&mtaProtoMask != requiredProtocol {
+			return nil, fmt.Errorf("milter: negotiate: MTA does not offer required protocol options. offered: %q missing: %q", mtaProtoMask, requiredProtocol & ^mtaProtoMask)
 		}
 		m.protocol = milterProtocol & mtaProtoMask
 		maxDataSize = offeredMaxDataSize
@@ -137,7 +168,8 @@ func (m *serverSession) negotiate(msg *wire.Message, milterVersion uint32, milte
 				buffer.WriteByte(0)
 			}
 		}
-	} else if macroRequests != nil {
+	} else if macroRequests != nil && (m.server == nil || m.server.macroWarningLogged.CompareAndSwap(false, true)) {
+		// macro requests are optional, only log this once per server
 		LogWarning("milter could not send the needed macros since MTA does not support this")
 	}
 	// build negotiation response
@@ -232,7 +264,11 @@ func (m *serverSession) processMsg(backend Milter, msg *wire.Message) (*Response
 		data := msg.Data[len(from)+1:]
 
 		// the rest of the data are ESMTP arguments, separated by a zero byte.
-		esmtpArgs := strings.Join(wire.DecodeCStrings(data), " ")
+		args, err := wire.DecodeCStrings(data, maxESMTPArgs)
+		if err != nil {
+			return nil, fmt.Errorf("milter: mail: %w", err)
+		}
+		esmtpArgs := strings.Join(args, " ")
 		resp, err := backend.MailFrom(RemoveAngle(from), esmtpArgs, m.modifier.withState(modifierStateProgressOnly))
 		return resp, err
 
@@ -248,7 +284,11 @@ func (m *serverSession) processMsg(backend Milter, msg *wire.Message) (*Response
 		rest := msg.Data[len(to)+1:]
 
 		// the rest of the data are ESMTP arguments, separated by a zero byte.
-		esmtpArgs := strings.Join(wire.DecodeCStrings(rest), " ")
+		args, err := wire.DecodeCStrings(rest, maxESMTPArgs)
+		if err != nil {
+			return nil, fmt.Errorf("milter: rcpt: %w", err)
+		}
+		esmtpArgs := strings.Join(args, " ")
 		resp, err := backend.RcptTo(RemoveAngle(to), esmtpArgs, m.modifier.withState(modifierStateProgressOnly))
 		return resp, err
 
@@ -261,7 +301,10 @@ func (m *serverSession) processMsg(backend Milter, msg *wire.Message) (*Response
 		if len(msg.Data) < 2 {
 			return nil, fmt.Errorf("milter: header: unexpected data size: %d", len(msg.Data))
 		}
-		headerData := wire.DecodeCStrings(msg.Data)
+		headerData, err := wire.DecodeCStrings(msg.Data, 2)
+		if err != nil {
+			return nil, fmt.Errorf("milter: header: %w", err)
+		}
 		if len(headerData) != 2 {
 			return nil, fmt.Errorf("milter: header: unexpected number of strings: %d", len(headerData))
 		}
@@ -321,7 +364,10 @@ func (m *serverSession) processMsg(backend Milter, msg *wire.Message) (*Response
 		}
 		m.macros.DelStageAndAbove(stage)
 		// convert data to Go strings
-		data := wire.DecodeCStrings(msg.Data[1:])
+		data, err := wire.DecodeCStrings(msg.Data[1:], maxMacroStrings)
+		if err != nil {
+			return nil, fmt.Errorf("milter: macro: %w", err)
+		}
 		if len(data) != 0 {
 			if len(data)%2 == 1 {
 				data = append(data, "")
@@ -383,7 +429,7 @@ func (m *serverSession) HandleMilterCommands() {
 		}
 		return
 	}
-	resp, err := m.negotiate(msg, m.server.options.maxVersion, m.server.options.actions, m.server.options.protocol, m.server.options.negotiationCallback, m.server.options.macrosByStage, 0)
+	resp, err := m.negotiate(msg, m.server.options.maxVersion, m.server.options.actions, m.server.options.protocol, m.server.options.optionalProtocol, m.server.options.negotiationCallback, m.server.options.macrosByStage, 0)
 	if err != nil {
 		if !ignoreError(err) {
 			LogWarning("Error negotiating: %v", err)
@@ -441,14 +487,12 @@ func (m *serverSession) HandleMilterCommands() {
 		currentCommand, ok := codeOrderMap[code]
 		if ok {
 			if lastOrder > currentCommand && lastCode != wire.CodeAbort {
+				m.currentCommand = wire.CodeAbort
 				_, err = m.processMsg(backend, &wire.Message{Code: wire.CodeAbort})
 				if err != nil {
+					// The MTA did not send this Abort, so it does not wait for a reply. Just close the session.
 					if !ignoreError(err) {
-						// log error condition
 						LogWarning("Error performing milter command: %v", err)
-						if resp != nil && !m.skipResponse(msg.Code) {
-							_ = m.writePacket(resp.Response())
-						}
 					}
 					return
 				}
@@ -463,6 +507,7 @@ func (m *serverSession) HandleMilterCommands() {
 		lastCode = code
 
 		var resp *Response
+		m.currentCommand = msg.Code
 		resp, err = m.processMsg(backend, msg)
 		if err != nil {
 			if !ignoreError(err) {
@@ -473,6 +518,11 @@ func (m *serverSession) HandleMilterCommands() {
 				}
 			}
 			return
+		}
+		// The MTA waits for a reply to this event (e.g. because it did not offer the OptNoXXXReply option the backend
+		// was written for), but the backend did not return one. Do not let the MTA hang.
+		if resp == nil && m.expectsReply(msg.Code) {
+			resp = RespContinue
 		}
 		hasDecision = resp != nil && !resp.Continue()
 		if msg.Code == wire.CodeRcpt && hasDecision && resp != RespDiscard {
@@ -504,6 +554,16 @@ func (m *serverSession) HandleMilterCommands() {
 		if msg.Code == wire.CodeQuitNewConn && m.server.shuttingDown() {
 			return
 		}
+	}
+}
+
+// expectsReply returns true when the MTA waits for a reply to the event code.
+func (m *serverSession) expectsReply(code wire.Code) bool {
+	switch code {
+	case wire.CodeConn, wire.CodeHelo, wire.CodeMail, wire.CodeRcpt, wire.CodeData, wire.CodeUnknown, wire.CodeEOH, wire.CodeHeader, wire.CodeBody:
+		return !m.skipResponse(code)
+	default:
+		return false
 	}
 }
 

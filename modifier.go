@@ -208,22 +208,29 @@ func (ma ModifyAction) String() string {
 	}
 }
 
+// countArgs returns the number of elements bytes.Split(data, []byte{0}) would return, without allocating them.
+// The milter can send packets of up to 512 MiB, and splitting a packet full of NUL bytes would allocate
+// a 24-byte slice header for every NUL byte, so we check the number of arguments before we split data.
+func countArgs(data []byte) int {
+	return bytes.Count(data, []byte{0x00}) + 1
+}
+
 func parseModifyAct(msg *wire.Message) (*ModifyAction, error) {
 	act := &ModifyAction{}
 	data := msg.Data
 	switch wire.ModifyActCode(msg.Code) {
 	case wire.ActAddRcpt:
-		argv := bytes.Split(data, []byte{0x00})
-		if len(argv) != 2 {
-			return nil, fmt.Errorf("read modify action: wrong number of arguments %d for ActAddRcpt action", len(argv))
+		if n := countArgs(data); n != 2 {
+			return nil, fmt.Errorf("read modify action: wrong number of arguments %d for ActAddRcpt action", n)
 		}
+		argv := bytes.Split(data, []byte{0x00})
 		act.Type = ActionAddRcpt
 		act.Rcpt = string(argv[0])
 	case wire.ActAddRcptPar:
-		argv := bytes.Split(data, []byte{0x00})
-		if len(argv) > 3 || len(argv) < 2 {
-			return nil, fmt.Errorf("read modify action: wrong number of arguments %d for ActAddRcpt action", len(argv))
+		if n := countArgs(data); n > 3 || n < 2 {
+			return nil, fmt.Errorf("read modify action: wrong number of arguments %d for ActAddRcpt action", n)
 		}
+		argv := bytes.Split(data, []byte{0x00})
 		act.Type = ActionAddRcpt
 		act.Rcpt = string(argv[0])
 		if len(argv) == 3 {
@@ -245,10 +252,10 @@ func parseModifyAct(msg *wire.Message) (*ModifyAction, error) {
 		act.Type = ActionReplaceBody
 		act.Body = data
 	case wire.ActChangeFrom:
-		argv := bytes.Split(data, []byte{0x00})
-		if len(argv) > 3 || len(argv) < 2 {
-			return nil, fmt.Errorf("read modify action: wrong number of arguments %d for ActChangeFrom action", len(argv))
+		if n := countArgs(data); n > 3 || n < 2 {
+			return nil, fmt.Errorf("read modify action: wrong number of arguments %d for ActChangeFrom action", n)
 		}
+		argv := bytes.Split(data, []byte{0x00})
 		act.Type = ActionChangeFrom
 		act.From = string(argv[0])
 		if len(argv) == 3 {
@@ -273,10 +280,10 @@ func parseModifyAct(msg *wire.Message) (*ModifyAction, error) {
 		data = data[4:]
 		fallthrough
 	case wire.ActAddHeader:
-		argv := bytes.Split(data, []byte{0x00})
-		if len(argv) != 3 {
-			return nil, fmt.Errorf("read modify action: wrong number of arguments %d for header action: %v", len(argv), argv)
+		if n := countArgs(data); n != 3 {
+			return nil, fmt.Errorf("read modify action: wrong number of arguments %d for header action", n)
 		}
+		argv := bytes.Split(data, []byte{0x00})
 		if wire.ModifyActCode(msg.Code) == wire.ActAddHeader {
 			act.Type = ActionAddHeader
 		}
@@ -392,8 +399,9 @@ type Modifier interface {
 	//
 	// value can include newlines. They will be canonicalized to LF.
 	// If the value includes newlines, it should also have the continuation character (SP or HT) at the beginning of the lines.
-	// The continuation character is not mandatory, but it is recommended to use it.
-	// NUL characters get converted to SP.
+	// The continuation character is not mandatory: a HT gets added to lines without it.
+	// Empty lines, lines that only consist of whitespace and newlines at the end of value get removed.
+	// NUL characters get converted to SP. See [milterutil.FoldHeaderValue].
 	AddHeader(name, value string) error
 	// ChangeHeader replaces the header at the specified position with a new one.
 	// The index is per canonical header name and one-based. To delete a header, pass an empty value.
@@ -405,8 +413,10 @@ type Modifier interface {
 	//
 	// value can include newlines. They will be canonicalized to LF.
 	// If the value includes newlines, it should also have the continuation character (SP or HT) at the beginning of the lines.
-	// The continuation character is not mandatory, but it is recommended to use it.
-	// NUL characters get converted to SP.
+	// The continuation character is not mandatory: a HT gets added to lines without it.
+	// Empty lines, lines that only consist of whitespace and newlines at the end of value get removed.
+	// NUL characters get converted to SP. See [milterutil.FoldHeaderValue].
+	// A value that is not empty but becomes empty this way (e.g. "\r\n") returns an error instead of deleting the header.
 	ChangeHeader(index int, name, value string) error
 	// InsertHeader inserts the header at the specified position.
 	// index is one-based. Index 0 means at the very beginning.
@@ -418,8 +428,9 @@ type Modifier interface {
 	//
 	// value can include newlines. They will be canonicalized to LF.
 	// If the value includes newlines, it should also have the continuation character (SP or HT) at the beginning of the lines.
-	// The continuation character is not mandatory, but it is recommended to use it.
-	// NUL characters get converted to SP.
+	// The continuation character is not mandatory: a HT gets added to lines without it.
+	// Empty lines, lines that only consist of whitespace and newlines at the end of value get removed.
+	// NUL characters get converted to SP. See [milterutil.FoldHeaderValue].
 	//
 	// Unfortunately, when interacting with Sendmail the index is used to find the position
 	// in Sendmail's internal list of headers. Not all of those internal headers get sent to the milter.
@@ -546,7 +557,7 @@ func (m *modifier) AddHeader(name, value string) error {
 	var buffer bytes.Buffer
 	buffer.WriteString(name)
 	buffer.WriteByte(0)
-	buffer.WriteString(milterutil.CrLfToLf(value))
+	buffer.WriteString(milterutil.FoldHeaderValue(value))
 	buffer.WriteByte(0)
 	return m.write(modifierStateReadWrite, newResponse(wire.Code(wire.ActAddHeader), buffer.Bytes()))
 }
@@ -561,12 +572,17 @@ func (m *modifier) ChangeHeader(index int, name, value string) error {
 	if !validName(name) {
 		return fmt.Errorf("milter: invalid header name: %q", name)
 	}
+	folded := milterutil.FoldHeaderValue(value)
+	// an empty value deletes the header, do not do that when the caller wanted to set a value
+	if folded == "" && value != "" {
+		return fmt.Errorf("milter: header value %q is empty after folding (use an empty value to delete the header)", value)
+	}
 	var buffer bytes.Buffer
 	// BigEndian binary representation of the index
 	buffer.Write([]byte{byte(index >> 24), byte(index >> 16), byte(index >> 8), byte(index)})
 	buffer.WriteString(name)
 	buffer.WriteByte(0)
-	buffer.WriteString(milterutil.CrLfToLf(value))
+	buffer.WriteString(folded)
 	buffer.WriteByte(0)
 	return m.write(modifierStateReadWrite, newResponse(wire.Code(wire.ActChangeHeader), buffer.Bytes()))
 }
@@ -587,7 +603,7 @@ func (m *modifier) InsertHeader(index int, name, value string) error {
 	buffer.Write([]byte{byte(index >> 24), byte(index >> 16), byte(index >> 8), byte(index)})
 	buffer.WriteString(name)
 	buffer.WriteByte(0)
-	buffer.WriteString(milterutil.CrLfToLf(value))
+	buffer.WriteString(milterutil.FoldHeaderValue(value))
 	buffer.WriteByte(0)
 	return m.write(modifierStateReadWrite, newResponse(wire.Code(wire.ActInsertHeader), buffer.Bytes()))
 }

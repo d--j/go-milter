@@ -1,6 +1,10 @@
 package mailfilter
 
-import "github.com/d--j/go-milter"
+import (
+	"time"
+
+	"github.com/d--j/go-milter"
+)
 
 type options struct {
 	decisionAt      DecisionAt
@@ -9,6 +13,9 @@ type options struct {
 	header          *headerOption
 	rcptToValidator RcptToValidator
 	onPanicCallback milter.PanicCallback
+	deferDiscard    bool
+	readTimeout     *time.Duration
+	maxSessions     *int
 }
 
 type Option func(opt *options)
@@ -134,6 +141,8 @@ func WithBody(maxMem int, maxSize int64, maxAction MaxAction) Option {
 // WithRcptToValidator set a custom validator function that can be used to reject individual RCPT TO addresses.
 // If you do not set this, all recipient addresses will be accepted.
 // Your decision function can, of course, always remove recipients from the transaction (without notifying the SMTP client).
+// The validator runs at the RCPT TO stage, so [New] returns an error when you combine it with [WithDecisionAt]
+// set to [DecisionAtConnect], [DecisionAtHelo] or [DecisionAtMailFrom].
 func WithRcptToValidator(validator RcptToValidator) Option {
 	return func(opt *options) {
 		opt.rcptToValidator = validator
@@ -145,5 +154,47 @@ func WithRcptToValidator(validator RcptToValidator) Option {
 func WithOnPanic(callback milter.PanicCallback) Option {
 	return func(opt *options) {
 		opt.onPanicCallback = callback
+	}
+}
+
+// WithStalwartDeferredDiscard makes the mail filter send a [Discard] decision that was made before the DATA command
+// (e.g. with [DecisionAtMailFrom] or by a [RcptToValidator]) only at the end of the message when the MTA is Stalwart.
+//
+// Stalwart (checked with v1.0.3 and v1.2.2) answers a discard at MAIL FROM with "250" and ends the SMTP transaction,
+// so the SMTP client gets a "503" for its next RCPT TO or DATA command. At RCPT TO it only removes this recipient.
+// Sendmail and Postfix accept the rest of the transaction and silently drop the message.
+// With this option you get the Sendmail/Postfix behavior with Stalwart.
+//
+// Only use this option when the milter runs at Stalwart's data stage (this is the default for new milters in
+// Stalwart). Stalwart opens a new milter connection for each stage it runs the milter on, and only the data stage
+// connection sees the end of the message. When the milter only runs at e.g. the mail stage, the deferred
+// Discard never gets sent, and Stalwart delivers the message.
+//
+// This option has no effect for other MTAs.
+func WithStalwartDeferredDiscard() Option {
+	return func(opt *options) {
+		opt.deferDiscard = true
+	}
+}
+
+// WithReadTimeout sets how long the mail filter waits for the next command of the MTA before it closes the session.
+// The default is [milter.DefaultServerReadTimeout] (1 hour and 5 minutes).
+// The MTA sends commands while the SMTP client talks to it, so do not set this lower than the time your MTA waits
+// for the next SMTP command (Sendmail: 1 hour, Postfix: 5 minutes by default).
+// A timeout of 0 disables the read-timeout.
+// See [milter.WithReadTimeout].
+func WithReadTimeout(timeout time.Duration) Option {
+	return func(opt *options) {
+		opt.readTimeout = &timeout
+	}
+}
+
+// WithMaxSessions sets the maximum number of concurrent MTA connections the mail filter handles.
+// When the limit is reached, the mail filter accepts new connections only after a session ended.
+// The default is [milter.DefaultServerMaxSessions] (1000). A value smaller than 1 removes the limit.
+// See [milter.WithMaxSessions].
+func WithMaxSessions(maxSessions int) Option {
+	return func(opt *options) {
+		opt.maxSessions = &maxSessions
 	}
 }

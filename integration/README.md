@@ -15,7 +15,7 @@ title: How the integration test runner works
 flowchart TB
     runner[github.com/d--j/go-milter/integration/runner]
     milter["tests (./tests/*/test.go)"]
-    mta["MTA (Postfix|Sendmail|Mock)"]
+    mta["MTA (Postfix|Sendmail|Stalwart|Mock)"]
     runner -- starts/ends --> milter
     runner -- starts/ends --> mta
     runner -- sends SMTP messages --> mta
@@ -217,9 +217,12 @@ The available tags are:
 - `auth-no`: MTA supports sending without AUTH
 - `tls-starttls`: MTA supports STARTTLS
 - `tls-no`: MTA supports sending without STARTTLS
+- `reply-multiline`: MTA sends multi-line milter replies (`SMFIR_REPLYCODE`) to the SMTP client as-is
+- `quarantine`: MTA holds quarantined messages (`SMFIR_QUARANTINE`) instead of delivering them
 - `mta-mock`: Identifies the mock MTA
 - `mta-postfix`: Identifies the Postfix MTA
 - `mta-sendmail`: Identifies the Sendmail MTA
+- `mta-stalwart`: Identifies the Stalwart MTA (experimental, see below)
 - `exec-foreground`: MTA runs in foreground (internal tag)
 
 You can use `integration.HasTag` to check if a tag is set and use `integration.Skip` to exit your test. E.g.:
@@ -241,6 +244,9 @@ func main() {
 	// ...
 }
 ```
+
+A single test case can also require tags: when the first line of a `.testcase` file is `REQUIRE tag1 tag2`,
+the runner skips this test case for MTAs that do not have all of these tags.
 
 There is a convenience function `integration.RequiredTags` that checks if all required tags are set. If not, the test is
 skipped:
@@ -269,3 +275,69 @@ func main() {
 }
 
 ```
+
+## Stalwart (experimental)
+
+`mta/stalwart/mta.sh` uses the `stalwart` and `stalwart-cli` binaries from your `PATH`. When they are not there, it
+downloads the pinned release versions (`STALWART_VERSION` and `STALWART_CLI_VERSION` in `mta/stalwart/release.sh`)
+from GitHub, checks them against the SHA-256 checksums pinned in `release.sh` and caches them in
+`${XDG_CACHE_HOME:-$HOME/.cache}/go-milter-integration` (override with `STALWART_CACHE_DIR`). Linux and macOS on
+x86_64 and aarch64 are supported. The download needs `curl`, `tar`, `sha256sum` or `shasum` (and `xz` on Linux).
+When the binaries are neither found nor downloadable, the Stalwart MTA is skipped (the start command of an MTA can
+exit with `integration.ExitSkip` to skip all tests of this MTA). To bump the version, update the versions and all
+checksums in `release.sh` (and the build args in `docker/Dockerfile`).
+
+The Docker image already contains the binaries. Stalwart is not part of `make integration`; run it with
+`make integration-stalwart`. The GitHub workflow runs it (and caches the download).
+
+Stalwart keeps its configuration in its data store, so `mta/stalwart/mta.sh` starts it in recovery mode, applies
+`setup.ndjson` and `accounts.ndjson` with `stalwart-cli apply`, and then restarts it normally. The milter uses
+Stalwart's default negotiation flags (no `SMFIF_SETSYMLIST`, only `SMFIP_NOHELO|SMFIP_NOEOH`).
+
+go-milter detects Stalwart by its `{daemon_name}` macro (`Stalwart v<version>`) and works around these Stalwart bugs
+(checked with v1.2.2):
+
+- `SMFIR_CHGFROM` without ESMTP arguments gets an empty arguments string, since Stalwart rejects the frame otherwise.
+- Multi-line `SMFIR_REPLYCODE` replies get joined into one line, and `%%` gets un-escaped. Stalwart only handles
+  single-line replies and writes the text as-is.
+- With `mailfilter.WithStalwartDeferredDiscard()`, `mailfilter` sends a Discard decided before DATA at the end of the
+  message, since Stalwart ends the SMTP transaction when a milter discards at MAIL FROM. This is opt-in because it
+  only works when the milter also runs at Stalwart's `data` stage: when it only runs at the `mail` or `rcpt` stage,
+  Stalwart never sends the end of the message on that milter connection, and the message would get delivered.
+  The `mail-from` and `rcpt-to` tests use this option.
+- `SMFIR_PROGRESS` only gets sent as reply to body chunks and the end of the message, since Stalwart treats it as an
+  error for all other commands.
+- `mailfilter` sends `SMFIR_INSHEADER` indexes one lower than for Sendmail and Postfix. Those MTAs count their own
+  `Received` header field that they do not send to the milter, Stalwart adds its `Received` header field outside the
+  header list it sends to the milter.
+
+Stalwart v1.1.0 changed its header modifications to work like libmilter. For older versions go-milter also works
+around these bugs (checked with v1.0.3):
+
+- Folded header values get sent with `\r\n` line endings, since Stalwart writes header values as-is.
+- `SMFIR_CHGHEADER` with index 0 gets index 1 (Sendmail and Postfix treat 0 like 1, Stalwart ignores the change).
+- When header fields get added or inserted, `mailfilter` deletes the header fields above the last added header field
+  and re-adds them together with the new header fields (like `Trx.HeadersEnforceOrder` does for Sendmail).
+  Stalwart puts every added header field at the top (`SMFIR_ADDHEADER`, and `SMFIR_INSHEADER` with a header name that
+  is not in the message yet), and `SMFIR_INSHEADER` with index 0 always inserts at the very top. So we re-add the
+  header fields at index 0 in reverse order. Re-added header fields lose their original whitespace (Stalwart trims
+  header values), and appending a header field at the end re-adds all header fields. When the message has a header
+  field that cannot be sent back (invalid name, or a value that is not UTF-8), the new header fields end up at the top.
+  Low-level `milter.Milter` implementations still need to handle this themselves.
+- When `SMFIP_NOBODY` is negotiated Stalwart (before v1.1.1) also skips end-of-body, so the milter cannot send
+  modifications, and `mailfilter.WithStalwartDeferredDiscard()` has no effect. Stalwart does not offer `SMFIP_NOBODY`
+  by default.
+
+Stalwart does not have the `reply-multiline` tag, so the test cases with multi-line replies get skipped.
+It also does not have the `quarantine` tag: it delivers quarantined messages (with an `X-Quarantine` header), and the
+test runner would see this message as output of the next test case. So the quarantine test cases get skipped.
+
+Other differences that do not (currently) break test cases:
+
+- Stalwart opens a new milter connection for every SMTP stage it runs the milter on and replays connect/HELO/MAIL/RCPT
+  on each one, so a milter sees one SMTP session several times (with `mailfilter` your decision function gets called
+  several times). Only run the milter at the `data` stage (this is Stalwart's default for new milters) to avoid this.
+  `mailfilter` decisions for earlier stages still work, Stalwart then rejects at DATA.
+- Header values are trimmed even if `SMFIP_HDR_LEADSPC` was negotiated (Stalwart does not offer it by default), and
+  MAIL/RCPT are sent without ESMTP args.
+- Rejected recipients get a `503` reply.

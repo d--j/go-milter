@@ -496,7 +496,7 @@ func TestMilterClient_NegotiationMismatch(t *testing.T) {
 	mm := MockMilter{}
 	s := NewServer(WithMilter(func() Milter {
 		return &mm
-	}), WithActions(OptAddHeader|OptChangeHeader), WithProtocols(OptNoMailFrom))
+	}), WithActions(OptAddHeader|OptChangeHeader), WithProtocols(OptHeaderLeadingSpace))
 	local, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -509,12 +509,20 @@ func TestMilterClient_NegotiationMismatch(t *testing.T) {
 		t.Fatal("negotiation should fail")
 	}
 
-	client2 := NewClient("tcp", local.Addr().String(), WithActions(OptAddHeader), WithProtocols(OptNoMailFrom))
+	client2 := NewClient("tcp", local.Addr().String(), WithActions(OptAddHeader), WithProtocols(OptHeaderLeadingSpace))
 	session2, err := client2.Session(nil)
 	if err == nil {
 		session2.Close()
 		t.Fatal("negotiation should fail")
 	}
+}
+
+// optNegWithMacros returns a SMFIC_OPTNEG packet of a version 2 milter that requests macros for the connect stage
+func optNegWithMacros(macros string) []byte {
+	data := []byte{byte(wire.CodeOptNeg), 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}
+	data = append(data, macros...)
+	data = append(data, 0)
+	return append(binary.BigEndian.AppendUint32(nil, uint32(len(data))), data...)
 }
 
 func TestMilterClient_BogusServerNegotiation(t *testing.T) {
@@ -534,6 +542,7 @@ func TestMilterClient_BogusServerNegotiation(t *testing.T) {
 		{"wrong milter stage", nil, []byte{0, 0, 0, 18, byte(wire.CodeOptNeg), 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 0}, true},
 		{"wrong milter list", nil, []byte{0, 0, 0, 18, byte(wire.CodeOptNeg), 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 'a'}, true},
 		{"repeated milter stage", nil, []byte{0, 0, 0, 25, byte(wire.CodeOptNeg), 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 'a', 0, 0, 0, 0, 0, 'a', 0}, true},
+		{"too many requested macros", nil, optNegWithMacros(strings.Repeat("a,", maxMacrosPerStage+1)), false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -1408,7 +1417,7 @@ func TestMilterClient_WithMockServer(t *testing.T) {
 				expectErr1(t, s, act, err)
 			}, server: []byte{0, 0, 0, 8, byte(wire.ActChangeFrom), '<', '>', 0, 'A', 0, 'B', 0, 0, 0, 0, 1, byte(wire.ActAccept)}},
 		}},
-		{"ActChangeHeader working", withActC(withProtC(0), OptChangeFrom), ops{
+		{"ActChangeHeader working", withActC(withProtC(0), OptChangeHeader), ops{
 			{s1: sendConnect, v1: expectContinue, server: responseContinue},
 			{s1: sendHelo, v1: expectContinue, server: responseContinue},
 			{s1: sendMail, v1: expectContinue, server: responseContinue},
@@ -1511,7 +1520,7 @@ func TestMilterClient_WithMockServer(t *testing.T) {
 				expectErr1(t, s, act, err)
 			}, server: []byte{0, 0, 0, 1, 'O', 0, 0, 0, 1, byte(wire.ActAccept)}},
 		}},
-		{"Two messages in a row", withActC(withProtC(0), OptChangeFrom), ops{
+		{"Two messages in a row", withActC(withProtC(0), OptChangeHeader), ops{
 			{s1: sendConnect, v1: expectContinue, server: responseContinue},
 			{s1: sendHelo, v1: expectContinue, server: responseContinue},
 			{s1: sendMail, v1: expectContinue, server: responseContinue},
@@ -1541,7 +1550,7 @@ func TestMilterClient_WithMockServer(t *testing.T) {
 				}
 			}, server: []byte{0, 0, 0, 9, byte(wire.ActChangeHeader), 0, 0, 0, 3, 'A', 0, 'B', 0, 0, 0, 0, 1, byte(wire.ActAccept)}},
 		}},
-		{"Two connections in a row", withActC(withProtC(0), OptChangeFrom), ops{
+		{"Two connections in a row", withActC(withProtC(0), OptChangeHeader), ops{
 			{s1: sendConnect, v1: expectContinue, server: responseContinue},
 			{s1: sendHelo, v1: expectContinue, server: responseContinue},
 			{s1: sendMail, v1: expectContinue, server: responseContinue},
@@ -1600,7 +1609,7 @@ func TestMilterClient_WithMockServer(t *testing.T) {
 				}
 			}, server: nil},
 		}},
-		{"Abort after Rcpt", withActC(withProtC(0), OptChangeFrom), ops{
+		{"Abort after Rcpt", withActC(withProtC(0), OptChangeHeader), ops{
 			{s1: sendConnect, v1: expectContinue, server: responseContinue},
 			{s1: sendHelo, v1: expectContinue, server: responseContinue},
 			{s1: sendMail, v1: expectContinue, server: responseContinue},
@@ -1643,7 +1652,7 @@ func TestMilterClient_WithMockServer(t *testing.T) {
 				}
 			}, server: nil},
 		}},
-		{"milter rejects a rcpt", withActC(withProtC(0), OptChangeFrom), ops{
+		{"milter rejects a rcpt", withActC(withProtC(0), OptChangeHeader), ops{
 			{s1: sendConnect, v1: expectContinue, server: responseContinue},
 			{s1: sendHelo, v1: expectContinue, server: responseContinue},
 			{s1: sendMail, v1: expectContinue, server: responseContinue},
@@ -1719,6 +1728,181 @@ func TestMilterClient_WithMockServer(t *testing.T) {
 				} else {
 					panic("one of s1, s2 or s3 must be set")
 				}
+			}
+		})
+	}
+}
+
+func TestMilterClient_NoReplyNotOffered(t *testing.T) {
+	t.Parallel()
+	// The milter returns no response for connect and helo because it asks the MTA to not wait for one.
+	// The MTA does not offer these options, so the server needs to send a continue response on its own.
+	mm := MockMilter{}
+	s := NewServer(WithMilter(func() Milter {
+		return &mm
+	}), WithActions(OptAddHeader), WithProtocols(OptNoConnReply|OptNoHeloReply|OptNoBody))
+	local, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	go s.Serve(local)
+	defer s.Close()
+	client := NewClient("tcp", local.Addr().String(), WithActions(OptAddHeader), WithProtocols(OptNoUnknown), WithReadTimeout(2*time.Second))
+	session, err := client.Session(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+	if session.ProtocolOption(OptNoConnReply) || session.ProtocolOption(OptNoHeloReply) || session.ProtocolOption(OptNoBody) {
+		t.Fatal("protocol options must not be negotiated when the MTA does not offer them")
+	}
+	act, err := session.Conn("host", FamilyInet, 25565, "172.0.0.1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if act.Type != ActionContinue {
+		t.Fatalf("Conn: got %v, want continue", act)
+	}
+	act, err = session.Helo("helo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if act.Type != ActionContinue {
+		t.Fatalf("Helo: got %v, want continue", act)
+	}
+}
+
+// readModifyActsFrom lets s read the modification actions that the milter side writes as packets
+func readModifyActsFrom(t *testing.T, s *ClientSession, packets ...[]byte) ([]ModifyAction, *Action, error) {
+	t.Helper()
+	clientConn, serverConn := net.Pipe()
+	defer clientConn.Close()
+	s.conn = clientConn
+	s.readTimeout = time.Second
+	go func() {
+		defer serverConn.Close()
+		for _, p := range packets {
+			if _, err := serverConn.Write(p); err != nil {
+				return // the client stopped reading
+			}
+		}
+	}()
+	return s.readModifyActs()
+}
+
+func milterPacket(code wire.ModifyActCode, data []byte) []byte {
+	return append(binary.BigEndian.AppendUint32(nil, uint32(len(data)+1)), append([]byte{byte(code)}, data...)...)
+}
+
+func TestClientSession_readModifyActs_limits(t *testing.T) {
+	addHeader := milterPacket(wire.ActAddHeader, []byte("X-Test\x00value\x00"))
+	accept := milterPacket(wire.ModifyActCode(wire.ActAccept), nil)
+	newSession := func() *ClientSession {
+		return &ClientSession{version: 6, actionOpts: AllClientSupportedActionMasks, maxModifyActions: 3, maxModifyActionsSize: 1024}
+	}
+	t.Run("within limits", func(t *testing.T) {
+		mActs, act, err := readModifyActsFrom(t, newSession(), addHeader, addHeader, addHeader, accept)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(mActs) != 3 || act.Type != ActionAccept {
+			t.Fatalf("got %d modifications and %v", len(mActs), act)
+		}
+	})
+	t.Run("too many actions", func(t *testing.T) {
+		_, _, err := readModifyActsFrom(t, newSession(), addHeader, addHeader, addHeader, addHeader, accept)
+		if err == nil || !strings.Contains(err.Error(), "more than 3 modification actions") {
+			t.Fatalf("expected too many actions error, got %v", err)
+		}
+	})
+	t.Run("too many bytes", func(t *testing.T) {
+		body := milterPacket(wire.ActReplBody, make([]byte, 600))
+		_, _, err := readModifyActsFrom(t, newSession(), body, body, accept)
+		if err == nil || !strings.Contains(err.Error(), "more than 1024 bytes") {
+			t.Fatalf("expected too many bytes error, got %v", err)
+		}
+	})
+	t.Run("huge packet gets refused before reading it", func(t *testing.T) {
+		// only the header of a 256 MiB body replacement, the data never arrives
+		header := binary.BigEndian.AppendUint32(nil, 256*1024*1024)
+		_, _, err := readModifyActsFrom(t, newSession(), append(header, byte(wire.ActReplBody)))
+		if err == nil || !strings.Contains(err.Error(), "reject to read") {
+			t.Fatalf("expected the packet to be refused, got %v", err)
+		}
+	})
+	t.Run("progress does not count", func(t *testing.T) {
+		progress := milterPacket(wire.ModifyActCode(wire.ActProgress), nil)
+		_, act, err := readModifyActsFrom(t, newSession(), progress, progress, progress, progress, addHeader, accept)
+		if err != nil || act.Type != ActionAccept {
+			t.Fatalf("got %v, %v", act, err)
+		}
+	})
+	t.Run("no limits", func(t *testing.T) {
+		s := newSession()
+		s.maxModifyActions, s.maxModifyActionsSize = 0, 0
+		packets := [][]byte{milterPacket(wire.ActReplBody, make([]byte, 4096))}
+		for range 10 {
+			packets = append(packets, addHeader)
+		}
+		mActs, _, err := readModifyActsFrom(t, s, append(packets, accept)...)
+		if err != nil || len(mActs) != 11 {
+			t.Fatalf("got %d modifications, %v", len(mActs), err)
+		}
+	})
+}
+
+func TestClientSession_readModifyActs_notNegotiated(t *testing.T) {
+	accept := milterPacket(wire.ModifyActCode(wire.ActAccept), nil)
+	packets := map[wire.ModifyActCode][]byte{
+		wire.ActAddRcpt:      milterPacket(wire.ActAddRcpt, []byte("<a>\x00")),
+		wire.ActAddRcptPar:   milterPacket(wire.ActAddRcptPar, []byte("<a>\x00A=B\x00")),
+		wire.ActDelRcpt:      milterPacket(wire.ActDelRcpt, []byte("<a>\x00")),
+		wire.ActReplBody:     milterPacket(wire.ActReplBody, []byte("body")),
+		wire.ActAddHeader:    milterPacket(wire.ActAddHeader, []byte("X\x00v\x00")),
+		wire.ActChangeHeader: milterPacket(wire.ActChangeHeader, []byte("\x00\x00\x00\x01X\x00v\x00")),
+		wire.ActInsertHeader: milterPacket(wire.ActInsertHeader, []byte("\x00\x00\x00\x01X\x00v\x00")),
+		wire.ActChangeFrom:   milterPacket(wire.ActChangeFrom, []byte("<a>\x00")),
+		wire.ActQuarantine:   milterPacket(wire.ActQuarantine, []byte("reason\x00")),
+	}
+	needs := map[wire.ModifyActCode]OptAction{
+		wire.ActAddRcpt:      OptAddRcpt,
+		wire.ActAddRcptPar:   OptAddRcptWithArgs,
+		wire.ActDelRcpt:      OptRemoveRcpt,
+		wire.ActReplBody:     OptChangeBody,
+		wire.ActAddHeader:    OptAddHeader,
+		wire.ActChangeHeader: OptChangeHeader,
+		wire.ActInsertHeader: OptAddHeader,
+		wire.ActChangeFrom:   OptChangeFrom,
+		wire.ActQuarantine:   OptQuarantine,
+	}
+	for code, packet := range packets {
+		t.Run(fmt.Sprintf("%c", code), func(t *testing.T) {
+			// negotiated: accepted
+			s := &ClientSession{version: 6, actionOpts: needs[code]}
+			if _, _, err := readModifyActsFrom(t, s, packet, accept); err != nil {
+				t.Errorf("negotiated action got refused: %v", err)
+			}
+			// everything but this action negotiated: refused
+			s = &ClientSession{version: 6, actionOpts: AllClientSupportedActionMasks &^ needs[code]}
+			if code == wire.ActInsertHeader {
+				s.actionOpts &^= OptChangeHeader
+			}
+			if _, _, err := readModifyActsFrom(t, s, packet, accept); err == nil || !strings.Contains(err.Error(), "did not negotiate") {
+				t.Errorf("expected not negotiated error, got %v", err)
+			}
+		})
+	}
+	t.Run("insert header with change header", func(t *testing.T) {
+		s := &ClientSession{version: 6, actionOpts: OptChangeHeader}
+		if _, _, err := readModifyActsFrom(t, s, packets[wire.ActInsertHeader], accept); err != nil {
+			t.Errorf("got %v", err)
+		}
+	})
+	for _, code := range []wire.ModifyActCode{wire.ActChangeFrom, wire.ActAddRcptPar} {
+		t.Run(fmt.Sprintf("%c needs v6", code), func(t *testing.T) {
+			s := &ClientSession{version: 5, actionOpts: AllClientSupportedActionMasks}
+			if _, _, err := readModifyActsFrom(t, s, packets[code], accept); err == nil || !strings.Contains(err.Error(), "protocol version 5") {
+				t.Errorf("expected version error, got %v", err)
 			}
 		})
 	}

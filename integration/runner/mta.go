@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -11,7 +12,13 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/d--j/go-milter/integration"
 )
+
+// ErrMTASkipped is returned by [MTA.Start] when the start command exited with [integration.ExitSkip]
+// (e.g. because the MTA could not be installed)
+var ErrMTASkipped = errors.New("MTA skipped")
 
 type MTA struct {
 	path       string
@@ -84,9 +91,16 @@ func (m *MTA) Start() error {
 		}
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	m.wg.Add(1)
-	go func() {
+	skipped := false
+	m.wg.Go(func() {
 		b, err := m.cmd.CombinedOutput()
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) && exitErr.ExitCode() == integration.ExitSkip {
+			m.m.Lock()
+			skipped = true
+			m.m.Unlock()
+			LevelOneLogger.Printf("MTA %s skipped\n%s", m.path, b)
+		}
 		failed := !IsExpectedExitErr(err)
 		if failed {
 			LevelOneLogger.Print(err)
@@ -97,13 +111,17 @@ func (m *MTA) Start() error {
 		if failed || failedTest && len(b) > 0 {
 			LevelOneLogger.Printf("MTA %s output\n%s", m.path, b)
 		}
-		m.wg.Done()
 		cancel()
-	}()
+	})
 	err = WaitForPort(ctx, m.Port)
 	cancel()
 	if err != nil {
 		m.Stop()
+		m.m.Lock()
+		defer m.m.Unlock()
+		if skipped {
+			return ErrMTASkipped
+		}
 		return err
 	}
 	LevelOneLogger.Printf("MTA %s ready", m.path)

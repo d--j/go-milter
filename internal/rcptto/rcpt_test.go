@@ -136,6 +136,8 @@ func TestDel(t *testing.T) {
 		{"not-found", args{[]*addr.RcptTo{addr.NewRcptTo("root", "", "smtp")}, "toor"}, []*addr.RcptTo{addr.NewRcptTo("root", "", "smtp")}},
 		{"found", args{[]*addr.RcptTo{addr.NewRcptTo("root", "", "smtp")}, "root"}, []*addr.RcptTo{}},
 		{"found2", args{[]*addr.RcptTo{addr.NewRcptTo("root", "", "smtp"), addr.NewRcptTo("toor", "", "smtp")}, "root"}, []*addr.RcptTo{addr.NewRcptTo("toor", "", "smtp")}},
+		{"duplicates", args{[]*addr.RcptTo{addr.NewRcptTo("ceo@corp", "", "smtp"), addr.NewRcptTo("toor@corp", "", "smtp"), addr.NewRcptTo("ceo@corp", "", "smtp")}, "ceo@corp"}, []*addr.RcptTo{addr.NewRcptTo("toor@corp", "", "smtp")}},
+		{"domain-case-variants", args{[]*addr.RcptTo{addr.NewRcptTo("ceo@CORP.example", "", "smtp"), addr.NewRcptTo("ceo@corp.example", "", "smtp")}, "ceo@corp.example"}, []*addr.RcptTo{}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -144,6 +146,26 @@ func TestDel(t *testing.T) {
 				t.Errorf("Del() = %v, want %v", out(gotOut), out(tt.wantOut))
 			}
 		})
+	}
+}
+
+func TestDel_doesNotAlterInput(t *testing.T) {
+	t.Parallel()
+	in := []*addr.RcptTo{addr.NewRcptTo("ext1@other", "", "smtp"), addr.NewRcptTo("ext2@other", "", "smtp"), addr.NewRcptTo("int@corp", "", "smtp")}
+	// a filter that ranges over its slice and deletes while doing so must see every entry
+	var seen []string
+	rcptTos := in
+	for _, r := range in {
+		seen = append(seen, r.Addr)
+		if strings.HasSuffix(r.Addr, "@other") {
+			rcptTos = Del(rcptTos, r.Addr)
+		}
+	}
+	if want := []string{"ext1@other", "ext2@other", "int@corp"}; !reflect.DeepEqual(seen, want) {
+		t.Errorf("range saw %v, want %v", seen, want)
+	}
+	if want := []*addr.RcptTo{addr.NewRcptTo("int@corp", "", "smtp")}; !cmp(rcptTos, want) {
+		t.Errorf("Del() = %v, want %v", out(rcptTos), out(want))
 	}
 }
 

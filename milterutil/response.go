@@ -2,8 +2,9 @@ package milterutil
 
 import (
 	"fmt"
-	"golang.org/x/text/transform"
 	"strings"
+
+	"golang.org/x/text/transform"
 )
 
 // MaxResponseSize is the maximum size of a response string in bytes.

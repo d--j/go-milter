@@ -38,6 +38,7 @@ func main() {
 			// so the testcases allow the rejection at any step, not only at "DATA".
 		},
 		mailfilter.WithDecisionAt(mailfilter.DecisionAtData),
+		mailfilter.WithStalwartDeferredDiscard(),
 		mailfilter.WithRcptToValidator(func(_ context.Context, in *mailfilter.RcptToValidationInput) (mailfilter.Decision, error) {
 			if in.RcptTo.Addr == "reject-one@example.com" {
 				return mailfilter.Reject, nil

@@ -29,5 +29,5 @@ func main() {
 			trx.ChangeMailFrom("another@example.com", "")
 		}
 		return mailfilter.Accept, nil
-	}, mailfilter.WithDecisionAt(mailfilter.DecisionAtMailFrom))
+	}, mailfilter.WithDecisionAt(mailfilter.DecisionAtMailFrom), mailfilter.WithStalwartDeferredDiscard())
 }
