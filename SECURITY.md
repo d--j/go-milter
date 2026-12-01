@@ -6,8 +6,8 @@ go-milter has not reached 1.0 yet. Security fixes are only made for the latest m
 
 | Version  | Supported |
 |----------|-----------|
-| 0.10.x   | yes       |
-| < 0.10   | no        |
+| 0.11.x   | yes       |
+| < 0.11   | no        |
 
 ## Reporting a Vulnerability
 
