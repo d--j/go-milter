@@ -184,6 +184,11 @@ var _ transform.Transformer = (*SkipDoublePercentTransformer)(nil)
 // This transformer does not handle CR LF canonicalization, but it needs src to be properly encoded in this way.
 //
 // When you use this Transformer in a [transform.Chain] it can only handle lines with a maximum of 128 bytes.
+//
+// It needs to see the LF at the end of a line before it can write the line's prefix ("550-" or "550 "),
+// so a whole line has to fit into src. [transform.String] and [transform.Bytes] work with lines of any length,
+// but [transform.NewReader] and [transform.NewWriter] use a 4096 byte buffer: a longer line makes them fail with
+// [transform.ErrShortSrc]. Use [MaximumLineLengthTransformer] (after CR LF canonicalization) to limit the line length.
 type SMTPReplyTransformer struct {
 	rfc2034 string
 	Code    uint16
@@ -274,7 +279,9 @@ func (t *SMTPReplyTransformer) Transform(dst, src []byte, atEOF bool) (nDst, nSr
 	for nDst < len(dst) && nSrc < len(src) {
 		c := src[nSrc]
 		if !t.init || c == lf {
-			if len(dst) <= nDst+5 {
+			// we write up to 1 (LF) + 4 (code and separator) + len(t.rfc2034) + 1 (first char) bytes,
+			// copy would silently truncate the prefix when dst does not have enough room
+			if len(dst) < nDst+6+len(t.rfc2034) {
 				err = transform.ErrShortDst
 				return
 			}
@@ -530,7 +537,8 @@ func (t *MaximumLineLengthTransformer) Reset() {
 
 var _ transform.Transformer = (*MaximumLineLengthTransformer)(nil)
 
-// NewlineToSpaceTransformer is a [transform.Transformer] that replaces all CR LF and single CR in src to SP in dst.
+// NewlineToSpaceTransformer is a [transform.Transformer] that replaces all CR LF, single CR and single LF in src to SP in dst.
+// No state survives the end of src (atEOF), so a pending CR does not affect a later transformation, even without Reset.
 // It is UTF-8 safe because UTF-8 does not allow ASCII bytes in the middle of a rune.
 type NewlineToSpaceTransformer struct {
 	prevCR bool
@@ -565,6 +573,11 @@ func (t *NewlineToSpaceTransformer) Transform(dst, src []byte, atEOF bool) (nDst
 		nDst--
 		return
 	}
+	// src is consumed and there is no more input: an LF of the next value must not get swallowed
+	// when the transformer gets re-used without Reset. On ErrShortDst we keep the state, the caller calls us again.
+	if err == nil && atEOF {
+		t.prevCR = false
+	}
 	return
 }
 
@@ -590,6 +603,9 @@ func (t *NulToSpTransformer) Transform(dst, src []byte, _ bool) (nDst, nSrc int,
 		}
 		nDst++
 		nSrc++
+	}
+	if nSrc < len(src) {
+		err = transform.ErrShortDst
 	}
 	return
 }

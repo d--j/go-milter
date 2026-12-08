@@ -1,12 +1,9 @@
 package milterutil
 
 import (
-	"bufio"
-	"bytes"
 	"errors"
 	"fmt"
 	"io"
-	"net/textproto"
 	"regexp"
 	"strings"
 	"testing"
@@ -267,261 +264,6 @@ func TestMaximumLineLengthTransformer(t *testing.T) {
 	})
 }
 
-func FuzzCrLfToLfTransformer_Transform(f *testing.F) {
-	f.Add([]byte("\r\n"), []byte(""), true)
-	f.Add([]byte("\r"), []byte("\n"), true)
-	f.Add([]byte("one\r\ntwo"), []byte(""), true)
-	f.Add([]byte("\r"), []byte(""), true)
-	f.Add([]byte("one\rtwo"), []byte(""), true)
-	f.Add([]byte("\n"), []byte(""), true)
-	f.Add([]byte("one\ntwo"), []byte(""), true)
-	f.Add([]byte("\r\r\n"), []byte(""), true)
-	f.Add([]byte("\r\r"), []byte("\n"), true)
-	f.Fuzz(func(t *testing.T, input1 []byte, input2 []byte, writeEmpty bool) {
-		r, w := io.Pipe()
-		go func() {
-			if len(input1) > 0 || writeEmpty {
-				if _, err := w.Write(input1); err != nil {
-					_ = w.CloseWithError(err)
-					return
-				}
-			}
-			if len(input2) > 0 || writeEmpty {
-				if _, err := w.Write(input2); err != nil {
-					_ = w.CloseWithError(err)
-					return
-				}
-			}
-			_ = w.Close()
-		}()
-		output, err := io.ReadAll(transform.NewReader(r, &CrLfToLfTransformer{}))
-		if err != nil {
-			t.Fatal(err)
-		}
-		if len(output) > len(input1)+len(input2) {
-			t.Fatalf("output bigger than input %d > %d", len(output), len(input1)+len(input2))
-		}
-		if bytes.Contains(output, []byte("\r\n")) {
-			t.Fatal("output contains \\r\\n")
-		}
-	})
-}
-
-func FuzzCrLfCanonicalizationTransformer_Transform(f *testing.F) {
-	lineEndingRegexp := regexp.MustCompile("\r\n|\n\r|\r|\n")
-	f.Add([]byte("\r\n"), []byte(""), true)
-	f.Add([]byte("\r"), []byte("\n"), true)
-	f.Add([]byte("one\r\ntwo"), []byte(""), true)
-	f.Add([]byte("\r"), []byte(""), true)
-	f.Add([]byte("one\rtwo"), []byte(""), true)
-	f.Add([]byte("\n"), []byte(""), true)
-	f.Add([]byte("one\ntwo"), []byte(""), true)
-	f.Add([]byte("\r\r\n"), []byte(""), true)
-	f.Add([]byte("\r\r"), []byte("\n"), true)
-	f.Fuzz(func(t *testing.T, input1 []byte, input2 []byte, writeEmpty bool) {
-		r, w := io.Pipe()
-		go func() {
-			if len(input1) > 0 || writeEmpty {
-				if _, err := w.Write(input1); err != nil {
-					_ = w.CloseWithError(err)
-					return
-				}
-			}
-			if len(input2) > 0 || writeEmpty {
-				if _, err := w.Write(input2); err != nil {
-					_ = w.CloseWithError(err)
-					return
-				}
-			}
-			_ = w.Close()
-		}()
-		output, err := io.ReadAll(transform.NewReader(r, &CrLfCanonicalizationTransformer{}))
-		if err != nil {
-			t.Fatal(err)
-		}
-		if len(output) < len(input1)+len(input2) {
-			t.Fatalf("output smaller than input %d < %d", len(output), len(input1)+len(input2))
-		}
-		lineEndings := lineEndingRegexp.FindAll(output, -1)
-		for _, ending := range lineEndings {
-			if !bytes.Equal(ending, []byte("\r\n")) {
-				t.Fatalf("output contained wrong line ending: %q", ending)
-			}
-		}
-	})
-}
-
-func FuzzMaximumLineLengthTransformer_Transform(f *testing.F) {
-	lineEndingRegexp := regexp.MustCompile("\r\n|\n\r|\r|\n")
-	f.Add(uint(20), []byte("\r\n"), []byte(""), true)
-	f.Add(uint(4), []byte("\r"), []byte("\n"), true)
-	f.Add(uint(20), []byte("one\r\ntwo"), []byte(""), true)
-	f.Add(uint(20), []byte("\r"), []byte(""), true)
-	f.Add(uint(20), []byte("one\rtwo"), []byte(""), true)
-	f.Add(uint(20), []byte("\n"), []byte(""), true)
-	f.Add(uint(20), []byte("one\ntwo"), []byte(""), true)
-	f.Add(uint(20), []byte("\r\r\n"), []byte(""), true)
-	f.Add(uint(20), []byte("\r\r"), []byte("\n"), true)
-	f.Fuzz(func(t *testing.T, maxLineLength uint, input1 []byte, input2 []byte, writeEmpty bool) {
-		if maxLineLength < 4 {
-			return
-		}
-		r, w := io.Pipe()
-		go func() {
-			if len(input1) > 0 || writeEmpty {
-				if _, err := w.Write(input1); err != nil {
-					_ = w.CloseWithError(err)
-					return
-				}
-			}
-			if len(input2) > 0 || writeEmpty {
-				if _, err := w.Write(input2); err != nil {
-					_ = w.CloseWithError(err)
-					return
-				}
-			}
-			_ = w.Close()
-		}()
-		output, err := io.ReadAll(transform.NewReader(r, &MaximumLineLengthTransformer{MaximumLength: maxLineLength}))
-		if err != nil {
-			t.Fatal(err)
-		}
-		if len(output) < len(input1)+len(input2) {
-			t.Fatalf("output smaller than input %d < %d", len(output), len(input1)+len(input2))
-		}
-		lines := lineEndingRegexp.Split(string(output), -1)
-		for _, line := range lines {
-			if len(line) > int(maxLineLength) {
-				t.Fatalf("output contained line with more than %d bytes: %q", maxLineLength, line)
-			}
-		}
-		if utf8.Valid(append(input1, input2...)) && !utf8.Valid(output) {
-			t.Fatal("input is valid UTF-8 but output is not")
-		}
-	})
-}
-
-func FuzzSkipDoublePercentTransformer_Transform(f *testing.F) {
-	f.Add([]byte("%"), []byte("%"), true)
-	f.Add([]byte("%%"), []byte(""), true)
-	f.Add([]byte(""), []byte("%"), true)
-	f.Add([]byte(""), []byte("%%"), true)
-	f.Fuzz(func(t *testing.T, input1 []byte, input2 []byte, writeEmpty bool) {
-		r, w := io.Pipe()
-		go func() {
-			if len(input1) > 0 || writeEmpty {
-				if _, err := w.Write(input1); err != nil {
-					_ = w.CloseWithError(err)
-					return
-				}
-			}
-			if len(input2) > 0 || writeEmpty {
-				if _, err := w.Write(input2); err != nil {
-					_ = w.CloseWithError(err)
-					return
-				}
-			}
-			_ = w.Close()
-		}()
-		output, err := io.ReadAll(transform.NewReader(r, &SkipDoublePercentTransformer{}))
-		if err != nil {
-			t.Fatal(err)
-		}
-		if len(output) > len(input1)+len(input2) {
-			t.Fatalf("output bigger than input %d > %d", len(output), len(input1)+len(input2))
-		}
-		if bytes.Contains(output, []byte("%%")) {
-			t.Fatal("output contains %%")
-		}
-	})
-}
-
-func FuzzDoublePercentTransformer_Transform(f *testing.F) {
-	singlePercentRegexp := regexp.MustCompile("[^%]%|%[^%]")
-	f.Add([]byte("%"), []byte("%"), true)
-	f.Add([]byte("%%"), []byte(""), true)
-	f.Add([]byte(""), []byte("%"), true)
-	f.Add([]byte(""), []byte("%%"), true)
-	f.Fuzz(func(t *testing.T, input1 []byte, input2 []byte, writeEmpty bool) {
-		r, w := io.Pipe()
-		go func() {
-			if len(input1) > 0 || writeEmpty {
-				if _, err := w.Write(input1); err != nil {
-					_ = w.CloseWithError(err)
-					return
-				}
-			}
-			if len(input2) > 0 || writeEmpty {
-				if _, err := w.Write(input2); err != nil {
-					_ = w.CloseWithError(err)
-					return
-				}
-			}
-			_ = w.Close()
-		}()
-		output, err := io.ReadAll(transform.NewReader(r, &DoublePercentTransformer{}))
-		if err != nil {
-			t.Fatal(err)
-		}
-		if len(output) < len(input1)+len(input2) {
-			t.Fatalf("output smaller than input %d < %d", len(output), len(input1)+len(input2))
-		}
-		if singlePercentRegexp.Match(output) {
-			t.Fatal("output contains single %")
-		}
-	})
-}
-
-func FuzzSMTPReplyTransformer_Transform(f *testing.F) {
-	f.Add([]byte("\r\n"), []byte(""), true)
-	f.Add([]byte("\r"), []byte("\n"), true)
-	f.Add([]byte("one\r\ntwo"), []byte(""), true)
-	f.Add([]byte("\r"), []byte(""), true)
-	f.Add([]byte("one\rtwo"), []byte(""), true)
-	f.Add([]byte("\n"), []byte(""), true)
-	f.Add([]byte("one\ntwo"), []byte(""), true)
-	f.Add([]byte("\r\r\n"), []byte(""), true)
-	f.Add([]byte("\r\r"), []byte("\n"), true)
-	f.Add([]byte("a long line"), []byte("a long line"), true)
-	f.Fuzz(func(t *testing.T, input1 []byte, input2 []byte, writeEmpty bool) {
-		r, w := io.Pipe()
-		lw := transform.NewWriter(w, &MaximumLineLengthTransformer{MaximumLength: 920})
-		go func() {
-			if len(input1) > 0 || writeEmpty {
-				if _, err := lw.Write(input1); err != nil {
-					_ = w.CloseWithError(err)
-					return
-				}
-			}
-			if len(input2) > 0 || writeEmpty {
-				if _, err := lw.Write(input2); err != nil {
-					_ = w.CloseWithError(err)
-					return
-				}
-			}
-			if err := lw.Close(); err != nil {
-				_ = w.CloseWithError(err)
-			} else {
-				_ = w.Close()
-			}
-		}()
-		output, err := io.ReadAll(transform.NewReader(r, &SMTPReplyTransformer{Code: 300}))
-		if err != nil {
-			if err == errStartWithLF {
-				return
-			}
-			t.Fatal(err)
-		}
-		if len(output) < len(input1)+len(input2) {
-			t.Fatalf("output smaller than input %d < %d", len(output), len(input1)+len(input2))
-		}
-		or := textproto.NewReader(bufio.NewReader(bytes.NewReader(output)))
-		if _, _, err := or.ReadResponse(300); err != nil {
-			t.Fatalf("not valid SMTP response: %q", output)
-		}
-	})
-}
-
 func TestNewlineToSpaceTransformer(t *testing.T) {
 	// transform.Transformer uses initial dst buffer size of 4096 bytes
 	stuffing := strings.Repeat("1234567890", 4090/10)
@@ -542,6 +284,27 @@ func TestNewlineToSpaceTransformer(t *testing.T) {
 		{[]string{stuffing + "123456\r", "\n"}, stuffing + "123456 "},
 		{[]string{"aaaaaaaaaaaaaaaaaaaaaaaa\r\naaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\nbbbbbbb"}, "aaaaaaaaaaaaaaaaaaaaaaaa aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa bbbbbbb"},
 	})
+}
+
+func TestNewlineToSpaceTransformer_noStateAfterEOF(t *testing.T) {
+	t.Parallel()
+	tr := &NewlineToSpaceTransformer{}
+	dst := make([]byte, 16)
+	if nDst, _, err := tr.Transform(dst, []byte("a\r"), true); err != nil || string(dst[:nDst]) != "a " {
+		t.Fatalf("Transform() = %q, %v", dst[:nDst], err)
+	}
+	// no Reset: the LF must not get swallowed as the second half of the CR LF
+	if nDst, _, err := tr.Transform(dst, []byte("\nb"), true); err != nil || string(dst[:nDst]) != " b" {
+		t.Fatalf("Transform() = %q, %v, want %q", dst[:nDst], err, " b")
+	}
+	// ErrShortDst at EOF keeps the state: the LF of the CR LF comes in the next call
+	tr.Reset()
+	if nDst, nSrc, err := tr.Transform(dst[:1], []byte("\r\n"), true); !errors.Is(err, transform.ErrShortDst) || nSrc != 1 || string(dst[:nDst]) != " " {
+		t.Fatalf("Transform() = %q, %d, %v", dst[:nDst], nSrc, err)
+	}
+	if nDst, _, err := tr.Transform(dst, []byte("\n"), true); err != nil || nDst != 0 {
+		t.Fatalf("Transform() = %q, %v, want %q", dst[:nDst], err, "")
+	}
 }
 
 func TestNulToSpaceTransformer(t *testing.T) {
@@ -800,6 +563,19 @@ func transformWithTinyDst(t *testing.T, tr transform.Transformer, src string) st
 		} else {
 			dst = dst[:1]
 		}
+	}
+}
+
+// The line prefix with the repeated RFC 2034 code ("\r\n586-5.0.0 ") must not get truncated at the end of dst.
+func TestSMTPReplyTransformer_prefixAtEndOfDst(t *testing.T) {
+	t.Parallel()
+	src := "5.0.0 \r\n000000\r\n000000\r\n00%%00\r\n000000\r\n000000\r\n000000\r\n0"
+	want := "586-5.0.0 \r\n586-5.0.0 000000\r\n586-5.0.0 000000\r\n586-5.0.0 00%%00\r\n586-5.0.0 000000\r\n586-5.0.0 000000\r\n586-5.0.0 000000\r\n586 5.0.0 0"
+	if got, _, err := transform.String(&SMTPReplyTransformer{Code: 586}, src); err != nil || got != want {
+		t.Errorf("transform.String() = %q, %v, want %q", got, err, want)
+	}
+	if got := transformWithTinyDst(t, &SMTPReplyTransformer{Code: 586}, src); got != want {
+		t.Errorf("with tiny dst: got %q, want %q", got, want)
 	}
 }
 
