@@ -700,13 +700,13 @@ func (s *ClientSession) DataStart() (*Action, error) {
 
 func trimLastLineBreak(in string) string {
 	l := len(in)
-	if l > 2 && in[l-2:] == "\r\n" {
+	if l >= 2 && in[l-2:] == "\r\n" {
 		return in[:l-2]
 	}
-	if l > 1 && in[l-1:] == "\n" {
+	if l >= 1 && in[l-1:] == "\n" {
 		return in[:l-1]
 	}
-	if l > 1 && in[l-1:] == "\r" {
+	if l >= 1 && in[l-1:] == "\r" {
 		return in[:l-1]
 	}
 	return in
