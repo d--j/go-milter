@@ -136,7 +136,7 @@ func TestDiff(t *testing.T) {
 			{Kind: KindChange, Index: 1, Name: "DATE", Value: ""},
 		}, []Op{
 			{Index: 5, Name: "X-Test", Value: " 1"},
-			{Index: 5, Name: "X-Test", Value: " 1"},
+			{Index: 6, Name: "X-Test", Value: " 1"},
 		}},
 	}
 	for _, tt := range tests {
@@ -341,6 +341,91 @@ func TestRecreatePrefix(t *testing.T) {
 			}
 			if !reflect.DeepEqual(gotAddOps, tt.wantAddOps) {
 				t.Errorf("RecreatePrefix() gotAddOps = %+v, want %+v", gotAddOps, tt.wantAddOps)
+			}
+		})
+	}
+}
+
+// TestDiff_applied checks bugs found by FuzzDiff: the header the MTA ends up with must be the changed header.
+func TestDiff_applied(t *testing.T) {
+	type change func(h *Header)
+	tests := []struct {
+		name   string
+		orig   []string
+		change change
+	}{
+		{"insert before and after first", []string{"A: 1", "B: 2"}, func(h *Header) {
+			f := h.Fields()
+			f.Next()
+			f.InsertBefore("X", "x")
+			f.InsertAfter("Y", "y")
+		}},
+		{"insert after deleted field", []string{"From: 1", "To: 2", "Subject: 3"}, func(h *Header) {
+			f := h.Fields()
+			f.Next()
+			f.Next()
+			f.InsertAfter("X", "x")
+			f.Del()
+		}},
+		{"delete field with empty value", []string{"From: 1", "X-Empty:"}, func(h *Header) {
+			f := h.Fields()
+			f.Next()
+			f.Next()
+			f.Del()
+		}},
+		{"replace and delete", []string{"From: 1", "From: 2"}, func(h *Header) {
+			f := h.Fields()
+			f.Next()
+			f.Replace("To", "x")
+			f.Del()
+		}},
+		{"add and delete", []string{"From: 1"}, func(h *Header) {
+			h.Add("To", "x")
+			f := h.Fields()
+			f.Next()
+			f.Next()
+			f.Del()
+		}},
+		{"replace with empty value", []string{"From: 1"}, func(h *Header) {
+			f := h.Fields()
+			f.Next()
+			f.Replace("From", "")
+		}},
+		{"append more than 100 headers", []string{"From: 1", "To: 2"}, func(h *Header) {
+			for i := 0; i < 150; i++ {
+				h.Add(fmt.Sprintf("X-Add-%03d", i), "v")
+			}
+		}},
+		{"append more than 100 headers after a change", []string{"From: 1", "To: 2"}, func(h *Header) {
+			h.Set("To", "changed")
+			for i := 0; i < 150; i++ {
+				h.Add(fmt.Sprintf("X-Add-%03d", i), "v")
+			}
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			orig := &Header{}
+			for _, raw := range tt.orig {
+				key, _, _ := strings.Cut(raw, ":")
+				orig.AddRaw(key, []byte(raw))
+			}
+			changed := orig.Copy()
+			tt.change(changed)
+			want := wantHeader(changed)
+			for _, model := range []mtaModel{{deletedStays: true, hiddenReceived: true}, {deletedStays: false, hiddenReceived: true}} {
+				changeInsertOps, addOps := Diff(orig, changed)
+				h := newMtaHeader(model, orig)
+				h.applyOps(changeInsertOps, addOps)
+				if got := h.visible(); !equalStrings(got, want) {
+					t.Errorf("Diff with %+v: ops %+v %+v got %q, want %q", model, changeInsertOps, addOps, got, want)
+				}
+			}
+			changeInsertOps, addOps := RecreatePrefix(orig, changed)
+			h := newMtaHeader(mtaModel{}, orig)
+			h.applyRecreatePrefixOps(changeInsertOps, addOps)
+			if got := h.visible(); !equalStrings(got, want) {
+				t.Errorf("RecreatePrefix: ops %+v %+v got %q, want %q", changeInsertOps, addOps, got, want)
 			}
 		})
 	}

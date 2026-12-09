@@ -170,7 +170,8 @@ func (t *transaction) hasModifications() bool {
 		return true
 	}
 	for origFields.Next() && changedFields.Next() {
-		if !bytes.Equal(origFields.Raw(), changedFields.Raw()) {
+		// deleting a header with an empty value does not change its raw bytes, so also compare the deleted flag
+		if !bytes.Equal(origFields.Raw(), changedFields.Raw()) || origFields.IsDeleted() != changedFields.IsDeleted() {
 			return true
 		}
 	}

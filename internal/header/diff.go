@@ -8,6 +8,20 @@ const (
 	KindInsert
 )
 
+// sameRaw returns true when c (a field of the changed header) still is the unchanged field o.
+// A deleted field of a header with an empty value has the same raw bytes as the original, so we also need to check
+// the deleted flag.
+func sameRaw(o, c *Field) bool {
+	return bytes.Equal(o.Raw, c.Raw) && o.deleted == c.deleted
+}
+
+// needsReinsert returns true when the change from o to c cannot be sent as SMFIR_CHGHEADER: the field name changed
+// (a HeaderFields.Replace call) or the new value is empty but the field is not deleted (an empty value in
+// SMFIR_CHGHEADER deletes the field). Diff sends those as a deletion of o and an insert of c.
+func needsReinsert(o, c *Field) bool {
+	return !sameRaw(o, c) && (c.Key() != o.Key() || (!c.deleted && c.Value() == ""))
+}
+
 type fieldDiff struct {
 	kind  int
 	field *Field
@@ -45,12 +59,13 @@ func diffFieldsMiddle(orig []*Field, changed []*Field, index int) (diffs []field
 				for i = 0; i < changedI; i++ {
 					diffs = append(diffs, fieldDiff{KindInsert, changed[i], index - 1})
 				}
-				if bytes.Equal(changed[changedI].Raw, o.Raw) {
+				if sameRaw(o, changed[changedI]) {
 					diffs = append(diffs, fieldDiff{KindEqual, o, o.Index})
-				} else if changed[changedI].Key() == o.Key() {
+				} else if !needsReinsert(o, changed[changedI]) {
 					diffs = append(diffs, fieldDiff{KindChange, changed[changedI], o.Index})
 				} else {
-					// a HeaderFields.Replace call, delete the original
+					// A HeaderFields.Replace call with another key, or a change to an empty value
+					// (a change with an empty value would delete the field): delete the original
 					diffs = append(diffs, fieldDiff{
 						kind: KindChange,
 						field: &Field{
@@ -65,8 +80,8 @@ func diffFieldsMiddle(orig []*Field, changed []*Field, index int) (diffs []field
 						Index:        -1,
 						CanonicalKey: changed[changedI].CanonicalKey,
 						Raw:          changed[changedI].Raw,
+						deleted:      changed[changedI].deleted,
 					}, index})
-					index-- // in this special case we actually do not need to increase the index below
 				}
 				changedI++
 				break
@@ -74,8 +89,8 @@ func diffFieldsMiddle(orig []*Field, changed []*Field, index int) (diffs []field
 				panic("internal structure error: index of original was not found in changed: do not completely replace transaction.Headers – use its methods to alter it")
 			}
 		}
-		// we only consumed the first element of orig
-		index++
+		// We only consumed the first element of orig. index stays o.Index: inserts directly after o
+		// (with an empty rest of orig) must go after o, not after the field following o.
 		restDiffs := diffFields(orig[1:], changed[changedI:], index)
 		if len(restDiffs) > 0 {
 			diffs = append(diffs, restDiffs...)
@@ -89,7 +104,7 @@ func diffFields(orig []*Field, changed []*Field, index int) (diffs []fieldDiff) 
 	// find common prefix
 	commonPrefixLen, commonSuffixLen := 0, 0
 	for i := 0; i < origLen && i < changedLen; i++ {
-		if !bytes.Equal(orig[i].Raw, changed[i].Raw) || orig[i].Index != changed[i].Index {
+		if !sameRaw(orig[i], changed[i]) || orig[i].Index != changed[i].Index {
 			break
 		}
 		commonPrefixLen += 1
@@ -98,7 +113,7 @@ func diffFields(orig []*Field, changed []*Field, index int) (diffs []fieldDiff) 
 	// find common suffix (down to the commonPrefixLen element)
 	i, j := origLen-1, changedLen-1
 	for i > commonPrefixLen-1 && j > commonPrefixLen-1 {
-		if !bytes.Equal(orig[i].Raw, changed[j].Raw) || orig[i].Index != changed[j].Index {
+		if !sameRaw(orig[i], changed[j]) || orig[i].Index != changed[j].Index {
 			break
 		}
 		commonSuffixLen += 1
@@ -142,10 +157,17 @@ func Diff(orig *Header, changed *Header) (changeInsertOps []Op, addOps []Op) {
 	for _, diff := range diffs {
 		switch diff.kind {
 		case KindInsert:
+			if diff.field.deleted {
+				// a new field that got deleted again: nothing to insert
+				continue
+			}
 			idx := diff.index + 2
 			if idx-1 >= origLen {
+				// The consumer inserts add ops at Index (plus a constant offset) to append them at the end.
+				// Increase the index with every add op (like Recreate does), so that the index grows with the
+				// header list and every header gets appended after the previous one, however many we add.
 				addOps = append(addOps, Op{
-					Index: idx,
+					Index: idx + len(addOps),
 					Name:  diff.field.Key(),
 					Value: diff.field.Value(),
 				})
@@ -220,7 +242,7 @@ func RecreatePrefix(orig *Header, changed *Header) (changeInsertOps []Op, addOps
 		if f.deleted {
 			continue
 		}
-		if f.Index < 0 || f.Index >= len(orig.fields) || orig.fields[f.Index].CanonicalKey != f.CanonicalKey {
+		if f.Index < 0 || f.Index >= len(orig.fields) || needsReinsert(orig.fields[f.Index], f) {
 			last = i
 		}
 	}

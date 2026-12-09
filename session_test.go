@@ -41,6 +41,7 @@ func Test_milterSession_negotiate(t *testing.T) {
 		{"negotiation", fields{callback: func(mtaVersion, milterVersion uint32, mtaActions, milterActions OptAction, mtaProtocol, milterProtocol OptProtocol, offeredMaxData DataSize) (version uint32, actions OptAction, protocol OptProtocol, maxData DataSize, err error) {
 			return milterVersion, OptAddHeader, OptNoConnect, DataSize64K, nil
 		}}, msg(wire.CodeOptNeg, []byte{0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0}), msg(wire.CodeOptNeg, []byte{0, 0, 0, 6, 0, 0, 0, 1, 0, 0, 0, 1}), false},
+		{"negotiation uses maximum version of milter", fields{milterVersion: 2, milterActions: OptAddHeader}, msg(wire.CodeOptNeg, []byte{0, 0, 0, 6, 0, 0, 0, 1, 0, 0, 0, 0}), msg(wire.CodeOptNeg, []byte{0, 0, 0, 2, 0, 0, 0, 1, 0, 0, 0, 0}), false},
 		{"negotiation macros", fields{milterActions: OptSetMacros, macroRequests: macroRequests{{"j", "_"}, {"i"}}}, msg(wire.CodeOptNeg, []byte{0, 0, 0, 2, 0, 0, 1, 0, 0, 0, 0, 0}), msg(wire.CodeOptNeg, []byte{0, 0, 0, 2, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 'j', ' ', '_', 0, 0, 0, 0, 1, 'i', 0}), false},
 		{"set macros is optional", fields{milterActions: OptAddHeader | OptSetMacros, macroRequests: macroRequests{{"j"}}}, msg(wire.CodeOptNeg, []byte{0, 0, 0, 6, 0, 0, 0, 1, 0, 0, 0, 0}), msg(wire.CodeOptNeg, []byte{0, 0, 0, 6, 0, 0, 0, 1, 0, 0, 0, 0}), false},
 		{"other actions are required", fields{milterActions: OptAddHeader | OptChangeFrom}, msg(wire.CodeOptNeg, []byte{0, 0, 0, 6, 0, 0, 0, 1, 0, 0, 0, 0}), nil, true},

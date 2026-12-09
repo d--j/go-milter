@@ -1907,3 +1907,22 @@ func TestClientSession_readModifyActs_notNegotiated(t *testing.T) {
 		})
 	}
 }
+
+func Test_trimLastLineBreak(t *testing.T) {
+	t.Parallel()
+	for in, want := range map[string]string{
+		"":          "",
+		"\r\n":      "",
+		"\n":        "",
+		"\r":        "",
+		" v\r\n":    " v",
+		" v\n":      " v",
+		" v":        " v",
+		"v\r\n\r\n": "v\r\n",
+		" a\r\n b":  " a\r\n b",
+	} {
+		if got := trimLastLineBreak(in); got != want {
+			t.Errorf("trimLastLineBreak(%q) = %q, want %q", in, got, want)
+		}
+	}
+}

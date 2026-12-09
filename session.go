@@ -124,7 +124,11 @@ func (m *serverSession) negotiate(msg *wire.Message, milterVersion uint32, milte
 		if mtaVersion < 2 || mtaVersion > MaxServerProtocolVersion {
 			return nil, fmt.Errorf("milter: negotiate: unsupported protocol version: %d", mtaVersion)
 		}
-		m.version = mtaVersion
+		// use the highest version both sides support (milterVersion is the WithMaximumVersion option)
+		m.version = min(mtaVersion, milterVersion)
+		if m.version < 2 {
+			return nil, fmt.Errorf("milter: negotiate: unsupported protocol version: %d", m.version)
+		}
 		if requiredActions := milterActions & ^optionalActions; requiredActions&mtaActionMask != requiredActions {
 			return nil, fmt.Errorf("milter: negotiate: MTA does not offer required actions. offered: %q missing: %q", mtaActionMask, requiredActions & ^mtaActionMask)
 		}

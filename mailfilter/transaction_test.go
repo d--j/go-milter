@@ -308,6 +308,41 @@ func TestTransaction_sendModifications(t1 *testing.T) {
 	}
 }
 
+// Test_transaction_hasModifications_deleteEmptyHeader checks that deleting a header with an empty value counts as a
+// modification: its raw bytes do not change (with SMFIP_HDR_LEADSPC the raw value is exactly "X-Empty:").
+func Test_transaction_hasModifications_deleteEmptyHeader(t *testing.T) {
+	t.Parallel()
+	b, s := newMockBackend()
+	t.Cleanup(b.transaction.cleanup)
+	b.leadingSpace = true
+	_, _ = b.MailFrom("", "", s.mod)
+	_, _ = b.RcptTo("root@localhost", "", s.mod)
+	_, _ = b.Header("From", " <>", s.mod)
+	_, _ = b.Header("X-Empty", "", s.mod)
+	b.transaction.makeDecision(context.Background(), func(_ context.Context, trx Trx) (Decision, error) {
+		f := trx.Headers().Fields()
+		for f.Next() {
+			if f.CanonicalKey() == "X-Empty" {
+				f.Del()
+			}
+		}
+		return Accept, nil
+	})
+	if b.transaction.decisionErr != nil {
+		t.Fatal(b.transaction.decisionErr)
+	}
+	if !b.transaction.hasModifications() {
+		t.Fatal("hasModifications() = false, want true")
+	}
+	if err := b.transaction.sendModifications(s.mod); err != nil {
+		t.Fatal(err)
+	}
+	want := []*milter.ModifyAction{{Type: milter.ActionChangeHeader, HeaderIndex: 1, HeaderName: "X-Empty", HeaderValue: ""}}
+	if !reflect.DeepEqual(s.modifications, want) {
+		t.Fatalf("sendModifications() sent\n%swant\n%s", outputMessages(s.modifications), outputMessages(want))
+	}
+}
+
 func Test_transaction_HeadersEnforceOrder(t1 *testing.T) {
 	type fields struct {
 		mta MTA
