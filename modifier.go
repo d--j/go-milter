@@ -657,8 +657,9 @@ func (m *modifier) write(requiredState modifierState, resp *Response) error {
 		return fmt.Errorf("milter: tried to send action %q in state %d", resp, m.state)
 	}
 	msg := resp.Response()
-	if len(msg.Data) > int(DataSize64K) {
-		return fmt.Errorf("milter: invalid data length: %d > %d", len(msg.Data), DataSize64K)
+	// the MTA accepts packets of the negotiated size (at least 64K)
+	if maxData := max(m.maxDataSize, DataSize64K); len(msg.Data) > int(maxData) {
+		return fmt.Errorf("milter: invalid data length: %d > %d", len(msg.Data), maxData)
 	}
 	err := m.writePacket(resp.Response())
 	return err

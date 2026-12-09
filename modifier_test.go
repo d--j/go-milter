@@ -998,3 +998,32 @@ func Test_modifier_Get(t *testing.T) {
 		})
 	}
 }
+
+// Test_modifier_ReplaceBody_bigMaxDataSize checks that ReplaceBody uses chunks of the negotiated max data size.
+func Test_modifier_ReplaceBody_bigMaxDataSize(t *testing.T) {
+	t.Parallel()
+	for _, size := range []DataSize{DataSize256K, DataSize1M} {
+		var got []*wire.Message
+		m := &modifier{
+			macros: NewMacroBag(),
+			writePacket: func(msg *wire.Message) error {
+				// ReplaceBody re-uses its buffer, so copy the data
+				got = append(got, &wire.Message{Code: msg.Code, Data: bytes.Clone(msg.Data)})
+				return nil
+			},
+			state:       modifierStateReadWrite,
+			actions:     OptChangeBody,
+			maxDataSize: size,
+		}
+		body := bytes.Repeat([]byte("0123456789ABCDEF"), int(size)/16+1)
+		if err := m.ReplaceBody(bytes.NewReader(body)); err != nil {
+			t.Fatalf("ReplaceBody() with max data size %d: %v", size, err)
+		}
+		if len(got) != 2 || len(got[0].Data) != int(size) || !bytes.Equal(append(bytes.Clone(got[0].Data), got[1].Data...), body) {
+			t.Fatalf("ReplaceBody() with max data size %d sent %d packets", size, len(got))
+		}
+		if err := m.ReplaceBodyRawChunk(make([]byte, int(size)+1)); err == nil {
+			t.Fatalf("ReplaceBodyRawChunk() with %d bytes: want error", int(size)+1)
+		}
+	}
+}
